@@ -2,6 +2,7 @@
 #include <stdlib.h>
 #include <stddef.h>
 #include <stdbool.h>
+#include <math.h>
 
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_vulkan.h>
@@ -109,19 +110,63 @@ typedef struct ColorU {
     uint8_t r, g, b, a;
 } ColorU;
 
+typedef union Mat4 {
+    struct {
+        Vec4 i, j, k, t;
+    };
+    struct {
+        float m00, m01, m02, m03;
+        float m10, m11, m12, m13;
+        float m20, m21, m22, m23;
+        float m30, m31, m32, m33;
+    };
+    float m[4][4];
+    float c[16];
+} Mat4;
+
+typedef struct Quaternion {
+    float x, y, z, w;
+} Quaternion;
+
+static float    deg_to_rad(float degrees);
+
 static Vec2     vec2(float x, float y);
 static Vec3     vec3(float x, float y, float z);
 static Vec4     vec4(float x, float y, float z, float w);
+
+static float    vec2_length(Vec2 v);
+static float    vec3_length(Vec3 v);
+static float    vec4_length(Vec4 v);
+
+#define vec_length(v) _Generic((v), \
+    Vec2: vec2_length,          \
+    Vec3: vec3_length,          \
+    Vec4: vec4_length           \
+)(v)
+
+static float    vec3_dot(Vec3 a, Vec3 b);
+static Vec3     vec3_cross(Vec3 a, Vec3 b);
+static Vec3     vec3_normalize(Vec3 v);
+static Vec3     vec3_add(Vec3 a, Vec3 b);
+static Vec3     vec3_sub(Vec3 a, Vec3 b);
+static Vec3     vec3_mul(Vec3 v, float s);
+static Vec3     vec3_div(Vec3 v, float s);
+
 static ColorU   coloru(uint8_t r, uint8_t g, uint8_t b, uint8_t a);
 static Vec3     coloru_to_vec3(ColorU c);
 static Vec4     coloru_to_vec4(ColorU c);
-
+static Mat4     mat4_identity(void);
+static Mat4     mat4_perspective(float fov_y_radians, float aspect, float z_near);
+static Mat4     mat4_look_at(Vec3 eye, Vec3 center, Vec3 up);
+static Mat4     mat4_mul(const Mat4 *a, const Mat4 *b);
+static Vec4     mat4_mul_vec4(const Mat4 *m, Vec4 v);
 
 typedef struct Vk_Frame_Data {
     VkCommandBuffer command_buffer;
     VkFence         render_fence;
     VkSemaphore     swapchain_image_acquired_semaphore;
     uint32_t        image_index;
+    VkDescriptorSet scene_descriptor_set;
 } Vk_Frame_Data;
 
 typedef enum GPU_Buffer_Usage {
@@ -156,6 +201,12 @@ typedef struct Mesh {
     uint32_t    index_count;
 } Mesh;
 
+typedef struct Scene_Info {
+    Mat4    view_matrix;
+    Mat4    proj_matrix;
+    Mat4    vp_matrix;
+} Scene_Info;
+
 typedef struct GPU_Pipeline {
     VkPipeline          handle;
     VkPipelineLayout    layout;
@@ -188,9 +239,14 @@ struct State {
     VkSemaphore                 swapchain_image_present_semaphore[MAX_SWAPCHAIN_IMAGES];
     VkCommandPool               command_pool;
     Vk_Frame_Data               frames[MAX_FRAMES_IN_FLIGHT];
+    VkDescriptorSetLayout       scene_descriptor_set_layout;
+    VkDescriptorPool            descriptor_pool;
+    GPU_Buffer                  scene_info_buffer;
     Mesh                        mesh;
     GPU_Pipeline                triangle_pipeline;
     GPU_Pipeline                mesh_pipeline;
+    Mat4                        proj_matrix;
+    Mat4                        view_matrix;
 } state;
 
 typedef enum {
@@ -225,6 +281,9 @@ static void         vk_shutdown(void);
 static Frame_Result vk_begin_frame(void);
 static void         vk_end_frame(void);
 static void         vk_draw_geometry(void);
+
+static bool         file_read_all(const char *filename, uint8_t **data, size_t *out_size);
+static void         file_free_data(uint8_t *data);
 
 static void         pipeline_builder_init(Pipeline_Builder *builder);
 static VkPipeline   pipeline_builder_build(const Pipeline_Builder *builder, VkDevice device);
@@ -263,6 +322,8 @@ static void         pipelines_shutdown(void);
 static bool         mesh_init(void);
 static void         mesh_shutdown(void);
 
+static bool         gltf_load(const char *filename);
+
 int main(void)
 {
     if (!SDL_Init(SDL_INIT_VIDEO)) {
@@ -293,6 +354,12 @@ int main(void)
         exit(1);
     }
 
+    if (!gltf_load("data/assets/CesiumMan.glb")) {
+        ERR("gltf_load failed");
+        exit(1);
+    }
+
+
     bool should_quit = false;
     for (;;) {
         for (SDL_Event e; SDL_PollEvent(&e);) {
@@ -305,6 +372,7 @@ int main(void)
 
         if (should_quit) break;
 
+
         Frame_Result result = vk_begin_frame();
         if (result == FRAME_RESULT_ERROR) {
             ERR("vk_begin_frame failed");
@@ -313,6 +381,16 @@ int main(void)
         else if (result == FRAME_RESULT_SKIP) {
             continue;
         }
+
+        int w, h;
+        SDL_GetWindowSizeInPixels(state.window, &w, &h);
+
+        state.proj_matrix = mat4_perspective(deg_to_rad(45.0f), (float)w / (float)h, 0.1f);
+        state.view_matrix = mat4_look_at(
+            vec3(0.0f,-3.0f, 5.0f), // eye
+            vec3(0.0f, 0.0f, 0.0f), // center
+            vec3(0.0f, 0.0f, 1.0f)  // up
+        );
 
         vk_draw_geometry();
 
@@ -326,6 +404,11 @@ int main(void)
 
     SDL_DestroyWindow(state.window);
     SDL_Quit();
+}
+
+static float deg_to_rad(float degrees)
+{
+    return degrees * (3.14159265358979323846f / 180.0f);
 }
 
 static Vec2 vec2(float x, float y)
@@ -343,6 +426,63 @@ static Vec4 vec4(float x, float y, float z, float w)
     return (Vec4){ .x = x, .y = y, .z = z, .w = w };
 }
 
+static float vec2_length(Vec2 v)
+{
+    return sqrtf(v.x * v.x + v.y * v.y);
+}
+
+static float vec3_length(Vec3 v)
+{
+    return sqrtf(v.x * v.x + v.y * v.y + v.z * v.z);
+}
+
+static float vec4_length(Vec4 v)
+{
+    return sqrtf(v.x * v.x + v.y * v.y + v.z * v.z);
+}
+
+static float vec3_dot(Vec3 a, Vec3 b)
+{
+    return a.x * b.x + a.y * b.y + a.z * b.z;
+}
+
+static Vec3 vec3_cross(Vec3 a, Vec3 b)
+{
+    return vec3(
+        a.y * b.z - a.z * b.y,
+        a.z * b.x - a.x * b.z,
+        a.x * b.y - a.y * b.x);
+}
+
+static Vec3 vec3_normalize(Vec3 v)
+{
+    float len = vec3_length(v);
+    if (fabsf(len) < 1e-6f) {
+        return vec3(0.0f, 0.0f, 0.0f);
+    }
+    return vec3(v.x / len, v.y / len, v.z / len);
+}
+
+static Vec3 vec3_add(Vec3 a, Vec3 b)
+{
+    return vec3(a.x + b.x, a.y + b.y, a.z + b.z);
+}
+
+static Vec3 vec3_sub(Vec3 a, Vec3 b)
+{
+    return vec3(a.x - b.x, a.y - b.y, a.z - b.z);
+}
+
+static Vec3 vec3_mul(Vec3 v, float s)
+{
+    return vec3(v.x * s, v.y * s, v.z * s);
+}
+
+static Vec3 vec3_div(Vec3 v, float s)
+{
+    return vec3(v.x / s, v.y / s, v.z / s);
+}
+
 static ColorU coloru(uint8_t r, uint8_t g, uint8_t b, uint8_t a)
 {
     return (ColorU){ .r = r, .g = g, .b = b, .a = a };
@@ -356,6 +496,60 @@ static Vec3 coloru_to_vec3(ColorU c)
 static Vec4 coloru_to_vec4(ColorU c)
 {
     return vec4(c.r / 255.0f, c.g / 255.0f, c.b / 255.0f, c.a / 255.0f);
+}
+
+static Mat4 mat4_identity(void)
+{
+    Mat4 m = { 0 };
+    m.m00 = 1.0f; m.m11 = 1.0f; m.m22 = 1.0f; m.m33 = 1.0f;
+    return m;
+}
+
+static Mat4 mat4_perspective(float fov_y_radians, float aspect, float z_near)
+{
+    float f = 1.0f / tanf(fov_y_radians / 2.0f);
+    float a = aspect;
+    float n = z_near;
+
+    return (Mat4){
+        .i = vec4(f / a, 0.0f, 0.0f, 0.0f),
+        .j = vec4(0.0f, -f, 0.0f, 0.0f),
+        .k = vec4(0.0f, 0.0f, 0.0f, -1.0f),
+        .t = vec4(0.0f, 0.0f, n, 0.0f),
+    };
+}
+
+static Mat4 mat4_look_at(Vec3 eye, Vec3 center, Vec3 up)
+{
+    Vec3 f = vec3_normalize(vec3_sub(center, eye));
+    Vec3 s = vec3_normalize(vec3_cross(f, up));
+    Vec3 u = vec3_cross(s, f);
+
+    return (Mat4){
+        .i = vec4(s.x, s.y, s.z, 0.0f),
+        .j = vec4(u.x, u.y, u.z, 0.0f),
+        .k = vec4(-f.x, -f.y, -f.z, 0.0f),
+        .t = vec4(-vec3_dot(s, eye), -vec3_dot(u, eye), vec3_dot(f, eye), 1.0f),
+    };
+}
+
+static Mat4 mat4_mul(const Mat4 *a, const Mat4 *b)
+{
+    Mat4 r = { 0 };
+    r.i = mat4_mul_vec4(a, b->i);
+    r.j = mat4_mul_vec4(a, b->j);
+    r.k = mat4_mul_vec4(a, b->k);
+    r.t = mat4_mul_vec4(a, b->t);
+    return r;
+}
+
+static Vec4 mat4_mul_vec4(const Mat4 *m, Vec4 v)
+{
+    return vec4(
+        m->i.x * v.x + m->j.x * v.y + m->k.x * v.z + m->t.x * v.w,
+        m->i.y * v.x + m->j.y * v.y + m->k.y * v.z + m->t.y * v.w,
+        m->i.z * v.x + m->j.z * v.y + m->k.z * v.z + m->t.z * v.w,
+        m->i.w * v.x + m->j.w * v.y + m->k.w * v.z + m->t.w * v.w);
 }
 
 // Global functions
@@ -3565,13 +3759,115 @@ static bool vk_initialize(bool enable_validation)
         }
     }
 
+    {
+        // For now, create a single descriptor pool for the whole application
+        VkDescriptorPoolSize pool_sizes[] = {
+            { VK_DESCRIPTOR_TYPE_SAMPLER, 1000 },
+            { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1000 },
+            { VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1000 },
+            { VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1000 },
+            { VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, 1000 },
+            { VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER, 1000 },
+            { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1000 },
+            { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1000 },
+            { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 1000 },
+            { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC, 1000 },
+            { VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT, 1000 },
+        };
+
+        VkDescriptorPoolCreateInfo dp_ci = {
+            .sType         = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+            .flags         = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT,
+            .maxSets       = 1000 * COUNTOF(pool_sizes),
+            .poolSizeCount = COUNTOF(pool_sizes),
+            .pPoolSizes    = pool_sizes,
+        };
+
+        VK_CHECK_RET_FALSE(vkCreateDescriptorPool(state.device, &dp_ci, state.alloc_cb, &state.descriptor_pool));
+    }
+
+    {
+        // Scene data. We allocate it once here to avoid doing it multiple times later.
+        VkDescriptorSetLayoutBinding scene_data_layout_bindings[] = {
+            {
+                .binding            = 0,
+                .descriptorType     = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+                .descriptorCount    = 1,
+                .stageFlags         = VK_SHADER_STAGE_VERTEX_BIT,
+                .pImmutableSamplers = NULL,
+            },
+        };
+
+        VkDescriptorSetLayoutCreateInfo descriptor_set_layout_ci = {
+            .sType        = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+            .bindingCount = COUNTOF(scene_data_layout_bindings),
+            .pBindings    = scene_data_layout_bindings,
+        };
+        VK_CHECK_RET_FALSE(vkCreateDescriptorSetLayout(
+            state.device,
+            &descriptor_set_layout_ci,
+            state.alloc_cb,
+            &state.scene_descriptor_set_layout));
+
+        for (uint32_t i = 0; i < MAX_FRAMES_IN_FLIGHT; ++i) {
+            VkDescriptorSetAllocateInfo ds_ai = {
+                .sType              = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+                .descriptorPool     = state.descriptor_pool,
+                .descriptorSetCount = 1,
+                .pSetLayouts        = &state.scene_descriptor_set_layout,
+            };
+            VK_CHECK_RET_FALSE(vkAllocateDescriptorSets(
+                state.device,
+                &ds_ai,
+                &state.frames[i].scene_descriptor_set));
+        }
+
+        // Create a single buffer to hold all scene data
+        state.scene_info_buffer = gpu_buffer_create(
+            sizeof(Scene_Info) * MAX_FRAMES_IN_FLIGHT,
+            GPU_BUFFER_USAGE_UNIFORM_BUFFER,
+            GPU_BUFFER_MEMORY_USAGE_CPU_TO_GPU);
+
+        // Update all the descriptor sets to point to the correct offset in the
+        // scene info buffer.
+        VkWriteDescriptorSet write_ds[MAX_FRAMES_IN_FLIGHT];
+
+        for (uint32_t i = 0; i < MAX_FRAMES_IN_FLIGHT; ++i) {
+            VkDescriptorBufferInfo buffer_info = {
+                .buffer = state.scene_info_buffer.buffer,
+                .offset = sizeof(Scene_Info) * i,
+                .range  = sizeof(Scene_Info),
+            };
+            write_ds[i] = (VkWriteDescriptorSet){
+                .sType           = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                .dstSet          = state.frames[i].scene_descriptor_set,
+                .dstBinding      = 0,
+                .dstArrayElement = 0,
+                .descriptorCount = 1,
+                .descriptorType  = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+                .pBufferInfo     = &buffer_info,
+            };
+        }
+
+        vkUpdateDescriptorSets(state.device, MAX_FRAMES_IN_FLIGHT, write_ds, 0, NULL);
+    }
+
     return true;
 }
 
-static void vk_shutdown(void) {
+static void vk_shutdown(void)
+{
     if (state.device) {
         vkDeviceWaitIdle(state.device);
     }
+
+    gpu_buffer_destroy(&state.scene_info_buffer);
+
+    if (state.scene_descriptor_set_layout)
+        vkDestroyDescriptorSetLayout(state.device, state.scene_descriptor_set_layout, state.alloc_cb);
+
+    if (state.descriptor_pool)
+        vkDestroyDescriptorPool(state.device, state.descriptor_pool, state.alloc_cb);
 
     for (uint32_t i = 0; i < MAX_FRAMES_IN_FLIGHT; ++i) {
         if (state.frames[i].render_fence) {
@@ -3581,24 +3877,22 @@ static void vk_shutdown(void) {
         }
     }
 
-    vkDestroyCommandPool(state.device, state.command_pool, state.alloc_cb);
+    if (state.command_pool)
+        vkDestroyCommandPool(state.device, state.command_pool, state.alloc_cb);
+
     vk_destroy_swapchain();
 
-    if (state.device) {
+    if (state.device)
         vkDestroyDevice(state.device, state.alloc_cb);
-    }
 
-    if (state.surface) {
+    if (state.surface)
         vkDestroySurfaceKHR(state.instance, state.surface, state.alloc_cb);
-    }
 
-    if (state.debug_messenger) {
+    if (state.debug_messenger)
         vkDestroyDebugUtilsMessengerEXT(state.instance, state.debug_messenger, state.alloc_cb);
-    }
 
-    if (state.instance) {
+    if (state.instance)
         vkDestroyInstance(state.instance, state.alloc_cb);
-    }
 }
 
 static Frame_Result vk_begin_frame(void)
@@ -3729,10 +4023,23 @@ static void vk_draw_geometry(void)
     };
     vkCmdSetScissor(cmd, 0, 1, &scissor);
 
+    // Update scene info buffer for this frame
+    Scene_Info *scene_info = (Scene_Info *)gpu_buffer_map(&state.scene_info_buffer) + frame_index;
+    scene_info->view_matrix = state.view_matrix;
+    scene_info->proj_matrix = state.proj_matrix;
+    scene_info->vp_matrix   = mat4_mul(&state.proj_matrix, &state.view_matrix);
+    gpu_buffer_unmap(&state.scene_info_buffer);
+
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, state.triangle_pipeline.handle);
     vkCmdDraw(cmd, 3, 1, 0, 0);
 
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, state.mesh_pipeline.handle);
+    vkCmdBindDescriptorSets(
+        cmd,
+        VK_PIPELINE_BIND_POINT_GRAPHICS,
+        state.mesh_pipeline.layout,
+        0, 1, &frame->scene_descriptor_set,
+        0, NULL);
     VkBuffer vertex_buffers[] = { state.mesh.vertex_buffer.buffer };
     VkDeviceSize offsets[] = { 0 };
     vkCmdBindVertexBuffers(cmd, 0, 1, vertex_buffers, offsets);
@@ -3740,6 +4047,35 @@ static void vk_draw_geometry(void)
     vkCmdDrawIndexed(cmd, state.mesh.index_count, 1, 0, 0, 0);
 
     vkCmdEndRendering(cmd);
+}
+
+static bool file_read_all(const char *filename, uint8_t **data, size_t *out_size)
+{
+    FILE *f = fopen(filename, "rb");
+    if (!f) {
+        return false;
+    }
+
+    fseek(f, 0, SEEK_END);
+    long size = ftell(f);
+    fseek(f, 0, SEEK_SET);
+
+    uint8_t *buffer = malloc(size);
+    if (fread(buffer, 1, size, f) != (size_t)size) {
+        free(buffer);
+        fclose(f);
+        return false;
+    }
+
+    fclose(f);
+    *data     = buffer;
+    *out_size = (size_t)size;
+    return true;
+}
+
+static void file_free_data(uint8_t *data)
+{
+    free(data);
 }
 
 static void pipeline_builder_init(Pipeline_Builder *builder)
@@ -3932,21 +4268,12 @@ static VkShaderModule shader_module_create(VkDevice device, const char *shader_n
     size_t code_size = 0;
     char filepath[2048];
     snprintf(filepath, sizeof(filepath), "data/shader/%s.spv", shader_name);
-    FILE* f = fopen(filepath, "rb");
-    if (!f) {
-        ERR("VULKAN: Failed to open shader file: %s", filepath);
+
+    uint8_t *code_buffer = NULL;
+    if (!file_read_all(filepath, &code_buffer, &code_size)) {
+        ERR("VULKAN: Failed to read shader file: %s", filepath);
         return VK_NULL_HANDLE;
     }
-
-    fseek(f, 0, SEEK_END);
-    code_size = ftell(f);
-    fseek(f, 0, SEEK_SET);
-    ASSERT(code_size % 4 == 0);
-
-    char* code_buffer = malloc(code_size);
-    fread(code_buffer, 1, code_size, f);
-    fclose(f);
-
 
     VkShaderModuleCreateInfo sm_ci = {
         .sType    = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
@@ -3959,7 +4286,7 @@ static VkShaderModule shader_module_create(VkDevice device, const char *shader_n
         ERR("VULKAN: Failed to create shader module for file: %s", filepath);
     }
 
-    free(code_buffer);
+    file_free_data(code_buffer);
     return shader_module;
 }
 
@@ -4140,11 +4467,15 @@ static bool pipelines_init(void)
         ASSERT(vert_shader_module);
         ASSERT(frag_shader_module);
 
-        VkPipelineLayoutCreateInfo pipeline_layout_ci = vk_make_pipeline_layout_create_info(NULL, 0, NULL, 0);
+        VkPipelineLayoutCreateInfo pipeline_layout_ci = vk_make_pipeline_layout_create_info(
+            &state.scene_descriptor_set_layout, 1,
+            NULL, 0);
+
         VkPipelineLayout mesh_pipeline_layout;
         VK_CHECK_RET_FALSE(
             vkCreatePipelineLayout(state.device, &pipeline_layout_ci, state.alloc_cb, &mesh_pipeline_layout));
 
+        pipeline_builder_set_layout(&pipeline_builder, mesh_pipeline_layout);
         pipeline_builder_set_graphics_shader_stages(&pipeline_builder, vert_shader_module, frag_shader_module);
         pipeline_builder_add_vertex_input(
             &pipeline_builder,
@@ -4197,10 +4528,10 @@ static void pipelines_shutdown(void)
 static bool mesh_init(void)
 {
     Vertex vertices[] = {
-        { .position = vec3(-0.5f, -0.5f, 0.0f), .color = coloru_to_vec3(coloru(0xA8, 0x00, 0x00, 0xFF)), },// Bottom-left
-        { .position = vec3( 0.5f, -0.5f, 0.0f), .color = coloru_to_vec3(coloru(0x00, 0xA8, 0x00, 0xFF)), },// Bottom-right
-        { .position = vec3(-0.5f,  0.5f, 0.0f), .color = coloru_to_vec3(coloru(0x00, 0x00, 0xA8, 0xFF)), },// Top-left
-        { .position = vec3( 0.5f,  0.5f, 0.0f), .color = coloru_to_vec3(coloru(0xA8, 0xA8, 0x00, 0xFF)), },// Top-right
+        { .position = vec3(-0.5f, 0.0f, -0.5f), .color = coloru_to_vec3(coloru(0xA8, 0x00, 0x00, 0xFF)), },// Bottom-left
+        { .position = vec3( 0.5f, 0.0f, -0.5f), .color = coloru_to_vec3(coloru(0x00, 0xA8, 0x00, 0xFF)), },// Bottom-right
+        { .position = vec3(-0.5f, 0.0f,  0.5f), .color = coloru_to_vec3(coloru(0x00, 0x00, 0xA8, 0xFF)), },// Top-left
+        { .position = vec3( 0.5f, 0.0f,  0.5f), .color = coloru_to_vec3(coloru(0xA8, 0xA8, 0x00, 0xFF)), },// Top-right
     };
     uint32_t indices[] = {
         0, 1, 2, // First triangle
@@ -4279,5 +4610,96 @@ static void mesh_shutdown(void)
     gpu_buffer_destroy(&state.mesh.vertex_buffer);
     gpu_buffer_destroy(&state.mesh.index_buffer);
     memset(&state.mesh, 0, sizeof(state.mesh));
+}
+
+static bool check_extension(const char *filepath, const char *extension)
+{
+    size_t filepath_len = strlen(filepath);
+    size_t extension_len = strlen(extension);
+    if (filepath_len < extension_len + 1) {
+        return false;
+    }
+    const char *file_extension = filepath + filepath_len - extension_len;
+    return (strcmp(file_extension, extension) == 0);
+}
+
+// =====================================
+// glTF
+// =====================================
+
+typedef struct GLTF_GLB_Header {
+    uint32_t magic;
+    uint32_t version;
+    uint32_t length;
+} GLTF_GLB_Header;
+
+typedef struct GLTF_GLB_Chunk {
+    uint32_t chunk_length;
+    uint32_t chunk_type;
+    uint8_t  chunk_data[];
+} GLTF_GLB_Chunk;
+
+static bool gltf_load(const char *filename)
+{
+    if (!check_extension(filename, ".glb")) {
+        ERR("GLTF: Only .glb files are supported in this example (at least for now)");
+        return false;
+    }
+
+    uint8_t *file_data = NULL;
+    size_t file_size = 0;
+    if (!file_read_all(filename, &file_data, &file_size)) {
+        ERR("GLTF: Failed to read file: %s", filename);
+        return false;
+    }
+
+    ASSERT(file_size >= sizeof(GLTF_GLB_Header));
+    if (file_size < sizeof(GLTF_GLB_Header)) {
+        ERR("GLTF: File too small to be a valid GLB file: %s", filename);
+        goto error_cleanup;
+    }
+
+    GLTF_GLB_Header *header = (GLTF_GLB_Header *)file_data;
+    if (header->magic != 0x46546C67) {
+        ERR("GLTF: Invalid GLB magic number in file: %s", filename);
+        goto error_cleanup;
+    }
+
+    if (header->version != 2) {
+        ERR("GLTF: Unsupported GLB version %u in file: %s", header->version, filename);
+        goto error_cleanup;
+    }
+
+    size_t offset = sizeof(GLTF_GLB_Header);
+    GLTF_GLB_Chunk *json_chunk = NULL;
+    GLTF_GLB_Chunk *bin_chunk  = NULL;
+
+    json_chunk = (GLTF_GLB_Chunk *)(file_data + offset);
+    offset += sizeof(GLTF_GLB_Chunk) + json_chunk->chunk_length;
+    if (json_chunk->chunk_type != 0x4E4F534A) { // JSON
+        ERR("GLTF: First chunk is not JSON in file: %s", filename);
+        goto error_cleanup;
+    }
+    bin_chunk = (GLTF_GLB_Chunk *)(file_data + offset);
+    offset += sizeof(GLTF_GLB_Chunk) + bin_chunk->chunk_length;
+    if (bin_chunk->chunk_type != 0x004E4942) {
+        // Binary chunk is optional, but it must be the second chunk if present
+        bin_chunk = NULL;
+    }
+
+    printf(
+        "GLTF: Found JSON chunk of size %u bytes\n > Content: %.*s\n",
+        json_chunk->chunk_length,
+        json_chunk->chunk_length,
+        (const char *)json_chunk->chunk_data);
+    if (bin_chunk) {
+        printf("GLTF: Found BIN chunk of size %u bytes\n", bin_chunk->chunk_length);
+    }
+
+    return true;
+
+error_cleanup:
+    file_free_data(file_data);
+    return false;
 }
 
