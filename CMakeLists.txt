@@ -67,6 +67,8 @@ set(SHADER_BINARY_DIR "${CMAKE_SOURCE_DIR}/data/shader")
 set(SHADER_SOURCES
     "${CMAKE_SOURCE_DIR}/src/shader/triangle.vert.glsl"
     "${CMAKE_SOURCE_DIR}/src/shader/triangle.frag.glsl"
+    "${CMAKE_SOURCE_DIR}/src/shader/mesh.vert.glsl"
+    "${CMAKE_SOURCE_DIR}/src/shader/mesh.frag.glsl"
 )
 
 set(GENERATED_SPV_FILES "")
