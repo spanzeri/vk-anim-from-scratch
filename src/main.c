@@ -151,6 +151,21 @@ typedef struct ColorU {
     uint8_t r, g, b, a;
 } ColorU;
 
+#define PIPELINE_MAX_SHADER_STAGES 5
+
+typedef struct Pipeline_Builder {
+    VkPipelineShaderStageCreateInfo         stages[PIPELINE_MAX_SHADER_STAGES];
+    uint32_t                                stage_count;
+    VkPipelineLayout                        layout;
+    VkPipelineInputAssemblyStateCreateInfo  input_assembly;
+    VkPipelineRasterizationStateCreateInfo  rasterization;
+    VkPipelineColorBlendAttachmentState     color_blend_attachment;
+    VkPipelineMultisampleStateCreateInfo    multisample;
+    VkPipelineDepthStencilStateCreateInfo   depth_stencil;
+    VkPipelineRenderingCreateInfo           rendering;
+    VkFormat                                color_attachment_format;
+} Pipeline_Builder;
+
 static Vec2     vec2(float x, float y);
 static Vec3     vec3(float x, float y, float z);
 static Vec4     vec4(float x, float y, float z, float w);
@@ -162,6 +177,32 @@ static bool         vk_initialize(bool enable_validation);
 static void         vk_shutdown(void);
 static Frame_Result vk_begin_frame(void);
 static void         vk_end_frame(void);
+static void         vk_draw_geometry(VkPipeline pipeline);
+
+static VkPipelineLayout pipeline_layout_create(VkDevice device);
+static void             pipeline_layout_destroy(VkDevice device, VkPipelineLayout layout);
+
+static void         pipeline_builder_init(Pipeline_Builder *builder);
+static VkPipeline   pipeline_builder_build(const Pipeline_Builder *builder, VkDevice device);
+
+static void         pipeline_destroy(VkDevice device, VkPipeline pipeline);
+static void         pipeline_builder_set_graphics_shader_stages(Pipeline_Builder *builder,
+                                                                VkShaderModule vert_shader,
+                                                                VkShaderModule frag_shader);
+static void         pipeline_builder_set_layout(Pipeline_Builder *builder, VkPipelineLayout layout);
+static void         pipeline_builder_set_input_topology(Pipeline_Builder *builder, VkPrimitiveTopology topology);
+static void         pipeline_builder_set_polygon_mode(Pipeline_Builder *builder, VkPolygonMode polygon_mode);
+static void         pipeline_builder_set_cull_mode(Pipeline_Builder *builder,
+                                                   VkCullModeFlags cull_mode,
+                                                   VkFrontFace front_face);
+static void         pipeline_builder_set_multisampline_none(Pipeline_Builder *builder);
+static void         pipeline_builder_disable_blending(Pipeline_Builder *builder);
+static void         pipeline_builder_set_color_attachment_format(Pipeline_Builder *builder, VkFormat format);
+static void         pipeline_builder_set_depth_format(Pipeline_Builder *builder, VkFormat format);
+static void         pipeline_builder_disable_depth_test(Pipeline_Builder *builder);
+
+static VkShaderModule   shader_module_create(VkDevice device, const char *shader_name);
+static void             shader_module_destroy(VkDevice device, VkShaderModule shader_module);
 
 int main(void)
 {
@@ -182,6 +223,32 @@ int main(void)
     }
 
     vk_initialize(ENABLE_VALIDATION);
+
+    VkShaderModule vert_shader_module = shader_module_create(state.device, "triangle.vert");
+    VkShaderModule frag_shader_module = shader_module_create(state.device, "triangle.frag");
+    ASSERT(vert_shader_module);
+    ASSERT(frag_shader_module);
+
+    VkPipelineLayout triangle_pipeline_layout = pipeline_layout_create(state.device);
+
+    Pipeline_Builder pipeline_builder;
+    pipeline_builder_init(&pipeline_builder);
+    pipeline_builder_set_graphics_shader_stages(&pipeline_builder, vert_shader_module, frag_shader_module);
+    pipeline_builder_set_layout(&pipeline_builder, triangle_pipeline_layout);
+    pipeline_builder_set_input_topology(&pipeline_builder, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
+    pipeline_builder_set_polygon_mode(&pipeline_builder, VK_POLYGON_MODE_FILL);
+    pipeline_builder_set_cull_mode(&pipeline_builder, VK_CULL_MODE_NONE, VK_FRONT_FACE_COUNTER_CLOCKWISE);
+    pipeline_builder_set_multisampline_none(&pipeline_builder);
+    pipeline_builder_disable_blending(&pipeline_builder);
+    pipeline_builder_disable_depth_test(&pipeline_builder);
+    pipeline_builder_set_color_attachment_format(&pipeline_builder, state.swapchain_image_format);
+    pipeline_builder_set_depth_format(&pipeline_builder, VK_FORMAT_UNDEFINED);
+
+    VkPipeline triangle_pipeline = pipeline_builder_build(&pipeline_builder, state.device);
+    ASSERT(triangle_pipeline);
+
+    shader_module_destroy(state.device, frag_shader_module);
+    shader_module_destroy(state.device, vert_shader_module);
 
     bool should_quit = false;
     for (;;) {
@@ -204,8 +271,13 @@ int main(void)
             continue;
         }
 
+        vk_draw_geometry(triangle_pipeline);
+
         vk_end_frame();
     }
+
+    pipeline_destroy(state.device, triangle_pipeline);
+    pipeline_layout_destroy(state.device, triangle_pipeline_layout);
 
     vk_shutdown();
 
@@ -2918,6 +2990,54 @@ static VkSubmitInfo2 vk_make_submit_info2(
     };
 }
 
+static VkPipelineShaderStageCreateInfo vk_make_pipeline_shader_module_create_info(
+    VkShaderStageFlagBits stage,
+    VkShaderModule shader_module)
+{
+    return (VkPipelineShaderStageCreateInfo){
+        .sType  = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+        .stage  = stage,
+        .module = shader_module,
+        .pName  = "main",
+    };
+}
+
+static VkRenderingAttachmentInfo vk_make_rendering_attachment_info(
+    VkImageView image_view,
+    VkClearValue* clear_value,
+    VkImageLayout image_layout)
+{
+    VkRenderingAttachmentInfo info = (VkRenderingAttachmentInfo){
+        .sType          = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+        .imageView      = image_view,
+        .imageLayout    = image_layout,
+        .loadOp         = clear_value ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD,
+        .storeOp        = VK_ATTACHMENT_STORE_OP_STORE,
+    };
+    if (clear_value) {
+        info.clearValue = *clear_value;
+    }
+    return info;
+}
+
+static VkRenderingInfo vk_make_rendering_info(
+    VkExtent2D extent,
+    VkRenderingAttachmentInfo* color_attachments,
+    uint32_t color_attachment_count,
+    VkRenderingAttachmentInfo* depth_attachment)
+{
+    return (VkRenderingInfo){
+        .sType                   = VK_STRUCTURE_TYPE_RENDERING_INFO,
+        .renderArea              = (VkRect2D){ .offset = {0, 0}, .extent = extent },
+        .layerCount              = 1,
+        .viewMask                = 0,
+        .colorAttachmentCount    = color_attachment_count,
+        .pColorAttachments       = color_attachments,
+        .pDepthAttachment        = depth_attachment,
+        .pStencilAttachment      = nullptr,
+    };
+}
+
 static void vk_transition_image(VkCommandBuffer cmd, VkImage image, VkImageLayout curr_layout, VkImageLayout next_layout)
 {
     // @TODO: Handle more complex layout transitions
@@ -2980,14 +3100,14 @@ static bool vk_create_swapchain(void)
 
     uint32_t format_count = 0;
     VK_CHECK_RET_FALSE(
-        vkGetPhysicalDeviceSurfaceFormatsKHR(state.physical_device, state.surface, &format_count, NULL));
+        vkGetPhysicalDeviceSurfaceFormatsKHR(state.physical_device, state.surface, &format_count, nullptr));
     if (format_count == 0) {
         ERR("VULKAN: No surface formats found");
         return false;
     }
     uint32_t present_mode_count = 0;
     VK_CHECK_RET_FALSE(
-        vkGetPhysicalDeviceSurfacePresentModesKHR(state.physical_device, state.surface, &present_mode_count, NULL));
+        vkGetPhysicalDeviceSurfacePresentModesKHR(state.physical_device, state.surface, &present_mode_count, nullptr));
     if (present_mode_count == 0) {
         ERR("VULKAN: No present modes found");
         return false;
@@ -3049,7 +3169,7 @@ static bool vk_create_swapchain(void)
     VK_CHECK_RET_FALSE(vkCreateSwapchainKHR(state.device, &sc_ci, state.alloc_cb, &new_swapchain));
 
     uint32_t new_image_count = 0;
-    VK_CHECK_RET_FALSE(vkGetSwapchainImagesKHR(state.device, new_swapchain, &new_image_count, NULL));
+    VK_CHECK_RET_FALSE(vkGetSwapchainImagesKHR(state.device, new_swapchain, &new_image_count, nullptr));
     if (new_image_count == 0) {
         ERR("VULKAN: No swapchain images found");
         vkDestroySwapchainKHR(state.device, new_swapchain, state.alloc_cb);
@@ -3155,7 +3275,7 @@ static bool vk_initialize(bool enable_validation)
         const char *layer_names[] = { "VK_LAYER_KHRONOS_validation" };
         if (enable_validation) {
             uint32_t layer_count = 0;
-            VK_CHECK(vkEnumerateInstanceLayerProperties(&layer_count, NULL));
+            VK_CHECK(vkEnumerateInstanceLayerProperties(&layer_count, nullptr));
             VkLayerProperties* layers = malloc(sizeof(VkLayerProperties) * layer_count);
             VK_CHECK(vkEnumerateInstanceLayerProperties(&layer_count, layers));
 
@@ -3237,7 +3357,7 @@ static bool vk_initialize(bool enable_validation)
     {
         // Pick physical device
         uint32_t gpu_count = 0;
-        VK_CHECK(vkEnumeratePhysicalDevices(state.instance, &gpu_count, NULL));
+        VK_CHECK(vkEnumeratePhysicalDevices(state.instance, &gpu_count, nullptr));
         if (gpu_count == 0) {
             ERR("VULKAN: No Vulkan-compatible GPU found");
             return false;
@@ -3290,7 +3410,7 @@ static bool vk_initialize(bool enable_validation)
     {
         // Find a queue family that supports graphics, compute and presentation
         uint32_t queue_family_count = 0;
-        vkGetPhysicalDeviceQueueFamilyProperties(state.physical_device, &queue_family_count, NULL);
+        vkGetPhysicalDeviceQueueFamilyProperties(state.physical_device, &queue_family_count, nullptr);
         if (queue_family_count == 0) {
             ERR("VULKAN: No queue families found");
             return false;
@@ -3336,7 +3456,7 @@ static bool vk_initialize(bool enable_validation)
             .pQueueCreateInfos       = &queue_ci,
             .enabledExtensionCount   = COUNTOF(device_extensions),
             .ppEnabledExtensionNames = device_extensions,
-            .pEnabledFeatures        = NULL,
+            .pEnabledFeatures        = nullptr,
         };
 
         VkResult res = vkCreateDevice(state.physical_device, &device_ci, state.alloc_cb, &state.device);
@@ -3465,7 +3585,7 @@ static Frame_Result vk_begin_frame(void)
         VK_IMAGE_LAYOUT_UNDEFINED,
         VK_IMAGE_LAYOUT_GENERAL);
 
-    Vec4 clear_color = coloru_to_vec4(coloru(0x44, 0x00, 0x00, 0xFF));
+    Vec4 clear_color = coloru_to_vec4(coloru(0x03, 0x36, 0x56, 0xFF));
 
     VkImageSubresourceRange clear_range = vk_make_image_subresource_range_all(VK_IMAGE_ASPECT_COLOR_BIT);
     vkCmdClearColorImage(
@@ -3520,5 +3640,271 @@ static void vk_end_frame(void)
     if (res == VK_ERROR_OUT_OF_DATE_KHR || res == VK_SUBOPTIMAL_KHR) {
         vk_create_swapchain();
     }
+}
+
+static void vk_draw_geometry(VkPipeline pipeline)
+{
+    uint64_t frame_index = (state.frame_count - 1) % MAX_FRAMES_IN_FLIGHT;
+    Vk_Frame_Data *frame = &state.frames[frame_index];
+    VkCommandBuffer cmd = frame->command_buffer;
+
+    VkRenderingAttachmentInfo color_attachment = vk_make_rendering_attachment_info(
+        state.swapchain_image_views[frame->image_index],
+        nullptr,
+        VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+    VkRenderingInfo rendering_info = vk_make_rendering_info(state.swapchain_extent, &color_attachment, 1, nullptr);
+    vkCmdBeginRendering(cmd, &rendering_info);
+
+    VkViewport viewport = (VkViewport){
+        .x        = 0.0f,
+        .y        = (float)state.swapchain_extent.height,
+        .width    = (float)state.swapchain_extent.width,
+        .height   = -(float)state.swapchain_extent.height,
+        .minDepth = 0.0f,
+        .maxDepth = 1.0f,
+    };
+    vkCmdSetViewport(cmd, 0, 1, &viewport);
+
+    VkRect2D scissor = (VkRect2D){
+        .offset = { 0, 0 },
+        .extent = state.swapchain_extent,
+    };
+    vkCmdSetScissor(cmd, 0, 1, &scissor);
+
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+    vkCmdDraw(cmd, 3, 1, 0, 0);
+
+    vkCmdEndRendering(cmd);
+}
+
+static VkPipelineLayout pipeline_layout_create(VkDevice device)
+{
+    VkPipelineLayoutCreateInfo layout_ci = {
+        .sType                  = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+        .setLayoutCount         = 0,
+        .pSetLayouts            = nullptr,
+        .pushConstantRangeCount = 0,
+        .pPushConstantRanges    = nullptr,
+    };
+
+    VkPipelineLayout layout;
+    if (vkCreatePipelineLayout(device, &layout_ci, nullptr, &layout) != VK_SUCCESS) {
+        ERR("VULKAN: Failed to create pipeline layout");
+        return VK_NULL_HANDLE;
+    }
+
+    return layout;
+}
+
+static void pipeline_layout_destroy(VkDevice device, VkPipelineLayout layout)
+{
+    vkQueueWaitIdle(state.graphics_queue);
+    vkDestroyPipelineLayout(device, layout, nullptr);
+}
+
+static void pipeline_builder_init(Pipeline_Builder *builder)
+{
+    memset(builder, 0, sizeof(Pipeline_Builder));
+    builder->input_assembly.sType                  = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO;
+    builder->input_assembly.topology               = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+    builder->input_assembly.primitiveRestartEnable = VK_FALSE;
+    builder->rasterization.sType                   = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
+    builder->rasterization.cullMode                = VK_CULL_MODE_BACK_BIT;
+    builder->rasterization.frontFace               = VK_FRONT_FACE_COUNTER_CLOCKWISE;
+    builder->multisample.sType                     = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
+    builder->depth_stencil.sType                   = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO;
+    builder->rendering.sType                       = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO;
+}
+
+static VkPipeline pipeline_builder_build(const Pipeline_Builder *builder, VkDevice device)
+{
+    VkPipelineViewportStateCreateInfo viewport_state = {
+        .sType         = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO,
+        .viewportCount = 1,
+        .scissorCount  = 1,
+    };
+
+    VkPipelineColorBlendStateCreateInfo color_blend =  {
+        .sType           = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
+        .logicOpEnable   = VK_FALSE,
+        .logicOp         = VK_LOGIC_OP_COPY,
+        .attachmentCount = 1,
+        .pAttachments    = &builder->color_blend_attachment,
+    };
+
+    VkPipelineVertexInputStateCreateInfo vertex_input = {
+        .sType                           = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO,
+    };
+
+    VkDynamicState dynamic_states[] = {
+        VK_DYNAMIC_STATE_VIEWPORT,
+        VK_DYNAMIC_STATE_SCISSOR,
+    };
+    VkPipelineDynamicStateCreateInfo dynamic_state = {
+        .sType             = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO,
+        .dynamicStateCount = COUNTOF(dynamic_states),
+        .pDynamicStates    = dynamic_states,
+    };
+
+    VkGraphicsPipelineCreateInfo pipeline_ci = {
+        .sType               = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
+        .stageCount          = builder->stage_count,
+        .pStages             = builder->stages,
+        .pVertexInputState   = &vertex_input,
+        .pInputAssemblyState = &builder->input_assembly,
+        .pViewportState      = &viewport_state,
+        .pRasterizationState = &builder->rasterization,
+        .pMultisampleState   = &builder->multisample,
+        .pDepthStencilState  = &builder->depth_stencil,
+        .pColorBlendState    = &color_blend,
+        .pDynamicState       = &dynamic_state,
+        .layout              = builder->layout,
+        .renderPass          = VK_NULL_HANDLE,
+        .subpass             = 0,
+        .pNext               = &builder->rendering,
+    };
+
+    // @TODO: Pipeline cache
+    VkPipeline pipeline;
+    if (vkCreateGraphicsPipelines(
+            device,
+            VK_NULL_HANDLE,
+            1,
+            &pipeline_ci,
+            state.alloc_cb,
+            &pipeline) != VK_SUCCESS)
+    {
+        ERR("VULKAN: Failed to create graphics pipeline");
+        return VK_NULL_HANDLE;
+    }
+
+    return pipeline;
+}
+
+static void pipeline_builder_set_graphics_shader_stages(
+    Pipeline_Builder *builder,
+    VkShaderModule vert_shader,
+    VkShaderModule frag_shader)
+{
+    builder->stages[0] = vk_make_pipeline_shader_module_create_info(VK_SHADER_STAGE_VERTEX_BIT, vert_shader);
+    builder->stages[1] = vk_make_pipeline_shader_module_create_info(VK_SHADER_STAGE_FRAGMENT_BIT, frag_shader);
+    builder->stage_count = 2;
+}
+
+static void pipeline_builder_set_layout(Pipeline_Builder *builder, VkPipelineLayout layout)
+{
+    builder->layout = layout;
+}
+
+static void pipeline_builder_set_input_topology(Pipeline_Builder *builder, VkPrimitiveTopology topology)
+{
+    builder->input_assembly.topology = topology;
+    builder->input_assembly.primitiveRestartEnable = VK_FALSE;
+}
+
+static void pipeline_builder_set_polygon_mode(Pipeline_Builder *builder, VkPolygonMode polygon_mode)
+{
+    builder->rasterization.polygonMode = polygon_mode;
+    builder->rasterization.lineWidth   = 1.0f;
+}
+
+static void pipeline_builder_set_cull_mode(Pipeline_Builder *builder, VkCullModeFlags cull_mode, VkFrontFace front_face)
+{
+    builder->rasterization.cullMode  = cull_mode;
+    builder->rasterization.frontFace = front_face;
+}
+
+static void pipeline_builder_set_multisampline_none(Pipeline_Builder *builder)
+{
+    builder->multisample.rasterizationSamples   = VK_SAMPLE_COUNT_1_BIT;
+    builder->multisample.sampleShadingEnable    = VK_FALSE;
+    builder->multisample.minSampleShading       = 1.0f;
+    builder->multisample.pSampleMask            = nullptr;
+    builder->multisample.alphaToCoverageEnable  = VK_FALSE;
+    builder->multisample.alphaToOneEnable       = VK_FALSE;
+}
+
+static void pipeline_builder_disable_blending(Pipeline_Builder *builder)
+{
+    builder->color_blend_attachment.blendEnable         = VK_FALSE;
+    builder->color_blend_attachment.colorWriteMask      =
+        VK_COLOR_COMPONENT_R_BIT |
+        VK_COLOR_COMPONENT_G_BIT |
+        VK_COLOR_COMPONENT_B_BIT |
+        VK_COLOR_COMPONENT_A_BIT;
+}
+
+static void pipeline_builder_set_color_attachment_format(Pipeline_Builder *builder, VkFormat format)
+{
+    builder->color_attachment_format           = format;
+    builder->rendering.colorAttachmentCount    = 1;
+    builder->rendering.pColorAttachmentFormats = &builder->color_attachment_format;
+}
+
+static void pipeline_builder_set_depth_format(Pipeline_Builder *builder, VkFormat format)
+{
+    builder->rendering.depthAttachmentFormat = format;
+}
+
+static void pipeline_builder_disable_depth_test(Pipeline_Builder *builder)
+{
+    builder->depth_stencil.depthTestEnable       = VK_FALSE;
+    builder->depth_stencil.depthWriteEnable      = VK_FALSE;
+    builder->depth_stencil.depthCompareOp        = VK_COMPARE_OP_ALWAYS;
+    builder->depth_stencil.depthBoundsTestEnable = VK_FALSE;
+    builder->depth_stencil.stencilTestEnable     = VK_FALSE;
+    builder->depth_stencil.front                 = (VkStencilOpState){0};
+    builder->depth_stencil.back                  = (VkStencilOpState){0};
+    builder->depth_stencil.minDepthBounds       = 0.0f;
+    builder->depth_stencil.maxDepthBounds       = 1.0f;
+}
+
+static void pipeline_destroy(VkDevice device, VkPipeline pipeline)
+{
+    vkQueueWaitIdle(state.graphics_queue);
+    vkDestroyPipeline(device, pipeline, state.alloc_cb);
+}
+
+static VkShaderModule shader_module_create(VkDevice device, const char *shader_name)
+{
+    // @TODO: We could be caching those. For simplicity, just re-read them every
+    // time (which - in this example - should be once).
+    size_t code_size = 0;
+    char filepath[2048];
+    snprintf(filepath, sizeof(filepath), "data/shader/%s.spv", shader_name);
+    FILE* f = fopen(filepath, "rb");
+    if (!f) {
+        ERR("VULKAN: Failed to open shader file: %s", filepath);
+        return VK_NULL_HANDLE;
+    }
+
+    fseek(f, 0, SEEK_END);
+    code_size = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    ASSERT(code_size % 4 == 0);
+
+    char* code_buffer = malloc(code_size);
+    fread(code_buffer, 1, code_size, f);
+    fclose(f);
+
+
+    VkShaderModuleCreateInfo sm_ci = {
+        .sType    = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+        .codeSize = code_size,
+        .pCode    = (const uint32_t*)code_buffer,
+    };
+
+    VkShaderModule shader_module;
+    if (vkCreateShaderModule(device, &sm_ci, nullptr, &shader_module) != VK_SUCCESS) {
+        ERR("VULKAN: Failed to create shader module for file: %s", filepath);
+    }
+
+    free(code_buffer);
+    return shader_module;
+}
+
+static void shader_module_destroy(VkDevice device, VkShaderModule shader_module)
+{
+    vkDestroyShaderModule(device, shader_module, nullptr);
 }
 

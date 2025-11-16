@@ -50,3 +50,44 @@ add_custom_command(TARGET ${PROJECT_NAME} POST_BUILD
     COMMENT "Copying compile_commands.json to project root"
     VERBATIM)
 
+# Shader compilation
+find_program(GLSLANG_VALIDATOR NAMES glslangValidator glslangvalidator glslangvalidator.exe)
+find_program(GLSLC glslc glslc.exe)
+if (GLSLANG_VALIDATOR)
+    set(SHADER_COMPILER "${GLSLANG_VALIDATOR}")
+    set(SHADER_COMPILER_ARGS "-V" "-o")
+elseif (GLSLC)
+    set(SHADER_COMPILER "${GLSLC}")
+    set(SHADER_COMPILER_ARGS "-o")
+else()
+    message(FATAL_ERROR "No GLSL to SPIR-V compiler found! Please install glslangValidator or glslc and ensure it is in your PATH.")
+endif()
+
+set(SHADER_BINARY_DIR "${CMAKE_SOURCE_DIR}/data/shader")
+set(SHADER_SOURCES
+    "${CMAKE_SOURCE_DIR}/src/shader/triangle.vert.glsl"
+    "${CMAKE_SOURCE_DIR}/src/shader/triangle.frag.glsl"
+)
+
+set(GENERATED_SPV_FILES "")
+foreach(SHADER_SOURCE IN LISTS SHADER_SOURCES)
+    get_filename_component(SHADER_FILENAME ${SHADER_SOURCE} NAME_WLE)
+    set(SPIRV_OUTPUT "${SHADER_BINARY_DIR}/${SHADER_FILENAME}.spv")
+    list(APPEND GENERATED_SPV_FILES ${SPIRV_OUTPUT})
+    if (SHADER_COMPILER)
+        add_custom_command(
+            OUTPUT ${SPIRV_OUTPUT}
+            COMMAND ${CMAKE_COMMAND} -E make_directory ${SHADER_BINARY_DIR}
+            COMMAND ${SHADER_COMPILER} ${SHADER_COMPILER_ARGS} ${SPIRV_OUTPUT} ${SHADER_SOURCE}
+            DEPENDS ${SHADER_SOURCE}
+            COMMENT "Compiling shader: ${SHADER_SOURCE} -> ${SPIRV_OUTPUT}"
+            VERBATIM
+        )
+    endif()
+endforeach()
+
+add_custom_target(shaders ALL
+    DEPENDS ${GENERATED_SPV_FILES}
+    COMMENT "Building all shaders (GLSL -> SPIR-V)")
+
+add_dependencies(${PROJECT_NAME} shaders)
