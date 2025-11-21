@@ -124,9 +124,9 @@ typedef union Mat4 {
     float c[16];
 } Mat4;
 
-typedef struct Quaternion {
+typedef struct Quat {
     float x, y, z, w;
-} Quaternion;
+} Quat;
 
 static float    deg_to_rad(float degrees);
 
@@ -158,8 +158,10 @@ static Vec4     coloru_to_vec4(ColorU c);
 static Mat4     mat4_identity(void);
 static Mat4     mat4_perspective(float fov_y_radians, float aspect, float z_near);
 static Mat4     mat4_look_at(Vec3 eye, Vec3 center, Vec3 up);
+static Mat4     mat4_from_trs(Vec3 translation, Quat rotation, Vec3 scale);
 static Mat4     mat4_mul(const Mat4 *a, const Mat4 *b);
 static Vec4     mat4_mul_vec4(const Mat4 *m, Vec4 v);
+static Quat     quat_normalize(Quat q);
 
 typedef struct Vk_Frame_Data {
     VkCommandBuffer command_buffer;
@@ -322,6 +324,32 @@ static void         pipelines_shutdown(void);
 static bool         mesh_init(void);
 static void         mesh_shutdown(void);
 
+// =====================================
+// GLTF
+// =====================================
+
+typedef struct GLTF_Node GLTF_Node;
+typedef struct GLTF_Scene GLTF_Scene;
+
+typedef struct GLTF_String {
+    const char  *data;
+    size_t      length;
+} GLTF_String;
+
+typedef struct GLTF_File {
+    GLTF_Node   *nodes;
+    size_t      node_count;
+    GLTF_Scene  *scenes;
+    size_t      scene_count;
+    int         scene;
+} GLTF_File;
+
+typedef struct GLTF_Scene {
+    int         *nodes;
+    size_t      node_count;
+    GLTF_String name;
+} GLTF_Scene;
+
 static bool         gltf_load(const char *filename);
 
 int main(void)
@@ -404,6 +432,8 @@ int main(void)
 
     SDL_DestroyWindow(state.window);
     SDL_Quit();
+
+    return 0;
 }
 
 static float deg_to_rad(float degrees)
@@ -533,6 +563,38 @@ static Mat4 mat4_look_at(Vec3 eye, Vec3 center, Vec3 up)
     };
 }
 
+static Mat4 mat4_from_trs(Vec3 translation, Quat rotation, Vec3 scale)
+{
+    Quat q = quat_normalize(rotation);
+    float xx = q.x * q.x;
+    float yy = q.y * q.y;
+    float zz = q.z * q.z;
+    float xy = q.x * q.y;
+    float xz = q.x * q.z;
+    float yz = q.y * q.z;
+    float wx = q.w * q.x;
+    float wy = q.w * q.y;
+    float wz = q.w * q.z;
+
+    // Column major right-hand matrix
+    float r00 = 1.0f - 2.0f * (yy + zz);
+    float r01 = 2.0f * (xy + wz);
+    float r02 = 2.0f * (xz - wy);
+    float r10 = 2.0f * (xy - wz);
+    float r11 = 1.0f - 2.0f * (xx + zz);
+    float r12 = 2.0f * (yz + wx);
+    float r20 = 2.0f * (xz + wy);
+    float r21 = 2.0f * (yz - wx);
+    float r22 = 1.0f - 2.0f * (xx + yy);
+
+    return (Mat4){
+        .i = vec4(r00 * scale.x, r10 * scale.x, r20 * scale.x, 0.0f),
+        .j = vec4(r01 * scale.y, r11 * scale.y, r21 * scale.y, 0.0f),
+        .k = vec4(r02 * scale.z, r12 * scale.z, r22 * scale.z, 0.0f),
+        .t = vec4(translation.x, translation.y, translation.z, 1.0f),
+    };
+}
+
 static Mat4 mat4_mul(const Mat4 *a, const Mat4 *b)
 {
     Mat4 r = { 0 };
@@ -550,6 +612,15 @@ static Vec4 mat4_mul_vec4(const Mat4 *m, Vec4 v)
         m->i.y * v.x + m->j.y * v.y + m->k.y * v.z + m->t.y * v.w,
         m->i.z * v.x + m->j.z * v.y + m->k.z * v.z + m->t.z * v.w,
         m->i.w * v.x + m->j.w * v.y + m->k.w * v.z + m->t.w * v.w);
+}
+
+static Quat quat_normalize(Quat q)
+{
+    float len = sqrtf(q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w);
+    if (len < 1e-6f) {
+        return (Quat){ 0.0f, 0.0f, 0.0f, 1.0f };
+    }
+    return (Quat){ q.x / len, q.y / len, q.z / len, q.w / len };
 }
 
 // Global functions
@@ -4624,6 +4695,380 @@ static bool check_extension(const char *filepath, const char *extension)
 }
 
 // =====================================
+// JSON
+// =====================================
+
+typedef enum {
+    JSON_TOK_INVALID,
+    JSON_TOK_OBJECT,
+    JSON_TOK_ARRAY,
+    JSON_TOK_STRING,
+    JSON_TOK_INTEGER,
+    JSON_TOK_FLOAT,
+    JSON_TOK_TRUE,
+    JSON_TOK_FALSE,
+    JSON_TOK_NULL,
+} JSON_Token_Kind;
+
+typedef struct JSON_Token JSON_Token;
+
+struct JSON_Token {
+    JSON_Token_Kind kind;
+    int             size;
+    const char      *start;
+    const char      *end;
+    JSON_Token      *parent;
+};
+
+typedef struct JSON_Parser {
+    const char  *data;
+    size_t      size;
+    int         next_tok;
+    size_t      offset;
+} JSON_Parser;
+
+typedef enum JSON_Error {
+    JSON_MISSING_ROOT_OBJECT      = -1,
+    JSON_UNMATCHED_BRACE          = -2,
+    JSON_UNMATCHED_SQUARE_BRACKET = -3,
+    JSON_MISSING_KEY              = -4,
+    JSON_UNEXPECTED_TOKEN         = -5,
+    JSON_UNTERMINATED_STRING      = -6,
+    JSON_UNEXPECTED_END_OF_INPUT  = -7,
+} JSON_Error;
+
+static JSON_Parser json_parser_init(const char *data, size_t size)
+{
+    return (JSON_Parser){
+        .data     = data,
+        .size     = size,
+    };
+}
+
+static int json_parse_string(JSON_Parser* p, JSON_Token* out_tok);
+static int json_parse_literal(JSON_Parser* p, JSON_Token* out_tok);
+static int json_parse_number(JSON_Parser* p, JSON_Token* out_tok);
+static JSON_Token* json_alloc_token(
+    JSON_Parser* p, JSON_Token* toks, int tok_count, JSON_Token_Kind kind, JSON_Token* parent);
+
+static int json_parse(JSON_Parser* p, JSON_Token* toks, int tok_count)
+{
+    JSON_Token* curr = NULL;
+    bool trailing_comma = false;
+    bool expected_value = false;
+    bool last_was_colon = false;
+    int open_objects = 0;
+    int open_arrays = 0;
+
+    for (; p->offset < p->size; p->offset++) {
+        char c = p->data[p->offset];
+        if (c == ' ' || c == '\t' || c == '\n' || c == '\r') {
+            continue;
+        }
+
+        expected_value = trailing_comma || last_was_colon;
+        trailing_comma = false;
+        last_was_colon = false;
+
+        switch (c) {
+            case '{': {
+                if (expected_value && curr && (curr->kind != JSON_TOK_ARRAY)) {
+                    return JSON_UNEXPECTED_TOKEN;
+                }
+                open_objects += 1;
+                JSON_Token* tok = json_alloc_token(p, toks, tok_count, JSON_TOK_OBJECT, curr);
+                curr = tok;
+            } break;
+
+            case '}': {
+                if (expected_value)
+                    return JSON_UNEXPECTED_TOKEN;
+                if (p->next_tok == 0)
+                    return JSON_UNMATCHED_BRACE;
+                open_objects -= 1;
+                if (curr) {
+                    if (curr && curr->kind != JSON_TOK_OBJECT)
+                        return JSON_UNMATCHED_BRACE;
+                    curr->end = &p->data[p->offset + 1];
+                    curr = curr->parent;
+                }
+                if (curr) { curr->size++; }
+            } break;
+
+            case '[': {
+                if (expected_value && curr && (curr->kind != JSON_TOK_ARRAY)) {
+                    return JSON_UNEXPECTED_TOKEN;
+                }
+                open_arrays += 1;
+                JSON_Token* tok = json_alloc_token(p, toks, tok_count, JSON_TOK_ARRAY, curr);
+                curr = tok;
+            } break;
+
+            case ']': {
+                if (expected_value)
+                    return JSON_UNEXPECTED_TOKEN;
+                if (p->next_tok == 0)
+                    return JSON_MISSING_ROOT_OBJECT;
+                open_arrays -= 1;
+                if (curr) {
+                    if (curr->kind != JSON_TOK_ARRAY)
+                        return JSON_UNMATCHED_SQUARE_BRACKET;
+                    curr->end = &p->data[p->offset + 1];
+                    curr = curr->parent;
+                }
+                if (curr) { curr->size++; }
+            } break;
+
+            case '"': {
+                JSON_Token* tok = json_alloc_token(p, toks, tok_count, JSON_TOK_STRING, curr);
+                int res = json_parse_string(p, tok);
+                if (res < 0) return res;
+                if (tok) { tok->parent = curr; }
+                if (curr) { curr->size++; }
+            } break;
+
+            case 't': case 'f': case 'n': {
+                if (expected_value && curr && (curr->kind != JSON_TOK_ARRAY)) {
+                    return JSON_UNEXPECTED_TOKEN;
+                }
+                if (curr && (curr->kind == JSON_TOK_OBJECT)) {
+                    if (curr->size % 2 == 0) {
+                        return JSON_MISSING_KEY;
+                    }
+                }
+                JSON_Token* tok = json_alloc_token(p, toks, tok_count, JSON_TOK_INVALID, curr);
+                int res = json_parse_literal(p, tok);
+                if (res < 0) return res;
+                if (curr) { curr->size++; }
+            } break;
+
+            case '-':
+            case '0': case '1': case '2': case '3': case '4':
+            case '5': case '6': case '7': case '8': case '9': {
+                if (expected_value && curr && (curr->kind != JSON_TOK_ARRAY)) {
+                    return JSON_UNEXPECTED_TOKEN;
+                }
+                if (curr && (curr->kind == JSON_TOK_OBJECT)) {
+                    if (curr->size % 2 == 0) {
+                        return JSON_MISSING_KEY;
+                    }
+                }
+                JSON_Token* tok = json_alloc_token(p, toks, tok_count, JSON_TOK_INVALID, curr);
+                int res = json_parse_number(p, tok);
+                if (res < 0) return res;
+                if (curr) { curr->size++; }
+            } break;
+
+            case ':': {
+                if (expected_value)
+                    return JSON_UNEXPECTED_TOKEN;
+                if (curr != NULL && curr->kind != JSON_TOK_OBJECT)
+                    return JSON_UNEXPECTED_TOKEN;
+                if (curr) {
+                    if (curr->kind != JSON_TOK_OBJECT)
+                        return JSON_UNEXPECTED_TOKEN;
+                    if (curr->size % 2 == 0)
+                        return JSON_MISSING_KEY;
+                    int prev_tok = p->next_tok - 1;
+                    if (prev_tok < tok_count && toks[prev_tok].kind != JSON_TOK_STRING) {
+                        return JSON_MISSING_KEY;
+                    }
+                }
+                last_was_colon = true;
+            } break;
+
+            case ',': {
+                if (expected_value)
+                    return JSON_UNEXPECTED_TOKEN;
+                trailing_comma = true;
+            } break;
+        }
+
+        expected_value = false;
+    }
+
+    if (open_objects != 0)  return JSON_UNMATCHED_BRACE;
+    if (open_arrays != 0)   return JSON_UNMATCHED_SQUARE_BRACKET;
+    if (expected_value)     return JSON_UNEXPECTED_END_OF_INPUT;
+    if (trailing_comma)     return JSON_UNEXPECTED_END_OF_INPUT;
+    if (last_was_colon)     return JSON_UNEXPECTED_END_OF_INPUT;
+    return p->next_tok;
+}
+
+static int json_parse_string(JSON_Parser* p, JSON_Token* out_tok)
+{
+    if (p->data[p->offset] != '"') {
+        return JSON_UNEXPECTED_TOKEN;
+    }
+    // Skip opening quote
+    p->offset++;
+    size_t start_offset = p->offset;
+    while (p->offset < p->size) {
+        char c = p->data[p->offset];
+        if (c == '"') {
+            break;
+        }
+        if (c == '\\') {
+            p->offset++;
+            if (p->offset >= p->size) { return JSON_UNTERMINATED_STRING; }
+            char next_c = p->data[p->offset];
+            switch (next_c) {
+                case '"': case '\\': case '/':
+                case 'b': case 'f': case 'n':
+                case 'r': case 't':
+                    p->offset++;
+                    break;
+                case 'u':
+                    if (p->offset + 4 >= p->size) { return JSON_UNTERMINATED_STRING; }
+                    p->offset += 5;
+                    break;
+                default:
+                    return JSON_UNEXPECTED_TOKEN;
+            }
+        }
+        else {
+            p->offset++;
+        }
+    }
+
+    if (p->offset >= p->size) {
+        return JSON_UNTERMINATED_STRING;
+    }
+
+    if (out_tok) {
+        out_tok->kind  = JSON_TOK_STRING;
+        out_tok->size  = 0;
+        out_tok->start = &p->data[start_offset];
+        out_tok->end   = &p->data[p->offset];
+    }
+
+    return 0;
+}
+
+static int json_parse_literal(JSON_Parser* p, JSON_Token* out_tok)
+{
+    const char* at = &p->data[p->offset];
+    size_t remaining = p->size - p->offset;
+    if (remaining >= 4 && strncmp(at, "true", 4) == 0) {
+        if (out_tok) {
+            out_tok->kind  = JSON_TOK_TRUE;
+            out_tok->size  = 0;
+            out_tok->start = &p->data[p->offset];
+            out_tok->end   = &p->data[p->offset + 4];
+        }
+        p->offset += 3;
+        return 0;
+    }
+    if (remaining >= 5 && strncmp(at, "false", 5) == 0) {
+        if (out_tok) {
+            out_tok->kind  = JSON_TOK_FALSE;
+            out_tok->size  = 0;
+            out_tok->start = &p->data[p->offset];
+            out_tok->end   = &p->data[p->offset + 5];
+        }
+        p->offset += 4;
+        return 0;
+    }
+    if (remaining >= 4 && strncmp(at, "null", 4) == 0) {
+        if (out_tok) {
+            out_tok->kind  = JSON_TOK_NULL;
+            out_tok->size  = 0;
+            out_tok->start = &p->data[p->offset];
+            out_tok->end   = &p->data[p->offset + 4];
+        }
+        p->offset += 3;
+        return 0;
+    }
+    return JSON_UNEXPECTED_TOKEN;
+}
+
+static int json_parse_number(JSON_Parser* p, JSON_Token* out_tok)
+{
+    size_t start_offset = p->offset;
+    if (p->data[p->offset] == '-') { p->offset++; }
+    if (p->offset >= p->size) { return JSON_UNEXPECTED_END_OF_INPUT; }
+
+    if (p->data[p->offset] == '0') {
+        p->offset++;
+    }
+    else if (p->data[p->offset] >= '1' && p->data[p->offset] <= '9') {
+        while (p->offset < p->size && p->data[p->offset] >= '0' && p->data[p->offset] <= '9') {
+            p->offset++;
+        }
+    }
+    else {
+        return JSON_UNEXPECTED_TOKEN;
+    }
+
+    if (p->offset > p->size) { return JSON_UNEXPECTED_END_OF_INPUT; }
+    char c = p->data[p->offset];
+    if (c != '.' && c != 'e' && c != 'E') {
+        if (out_tok) {
+            out_tok->kind  = JSON_TOK_INTEGER;
+            out_tok->size  = 0;
+            out_tok->start = &p->data[start_offset];
+            out_tok->end   = &p->data[p->offset];
+        }
+        p->offset--;
+        return 0;
+    }
+
+    // Parse fractional part
+    if (c == '.') {
+        p->offset++;
+        if (p->offset >= p->size) { return JSON_UNEXPECTED_END_OF_INPUT; }
+        if (p->data[p->offset] < '0' || p->data[p->offset] > '9') {
+            return JSON_UNEXPECTED_TOKEN;
+        }
+        while (p->offset < p->size && p->data[p->offset] >= '0' && p->data[p->offset] <= '9') {
+            p->offset++;
+        }
+    }
+    if (p->offset >= p->size) { return JSON_UNEXPECTED_END_OF_INPUT; }
+    c = p->data[p->offset];
+    if (c == 'e' || c == 'E') {
+        p->offset++;
+        if (p->offset >= p->size) { return JSON_UNEXPECTED_END_OF_INPUT; }
+        c = p->data[p->offset];
+        if (c == '+' || c == '-') {
+            p->offset++;
+            if (p->offset >= p->size) { return JSON_UNEXPECTED_END_OF_INPUT; }
+        }
+        if (p->data[p->offset] < '0' || p->data[p->offset] > '9') {
+            return JSON_UNEXPECTED_TOKEN;
+        }
+        while (p->offset < p->size && p->data[p->offset] >= '0' && p->data[p->offset] <= '9') {
+            p->offset++;
+        }
+    }
+
+    if (out_tok) {
+        out_tok->kind  = JSON_TOK_FLOAT;
+        out_tok->size  = 0;
+        out_tok->start = &p->data[start_offset];
+        out_tok->end   = &p->data[p->offset];
+    }
+    p->offset--;
+
+    return 0;
+}
+
+static JSON_Token* json_alloc_token(JSON_Parser* p, JSON_Token* toks, int tok_count, JSON_Token_Kind kind, JSON_Token* parent)
+{
+    int index = p->next_tok++;
+    if (index >= tok_count) {
+        return NULL;
+    }
+    JSON_Token* tok = &toks[index];
+    tok->kind   = kind;
+    tok->size   = 0;
+    tok->start  = &p->data[p->offset];
+    tok->end    = &p->data[p->offset];
+    tok->parent = parent;
+    return tok;
+}
+
+// =====================================
 // glTF
 // =====================================
 
@@ -4638,6 +5083,14 @@ typedef struct GLTF_GLB_Chunk {
     uint32_t chunk_type;
     uint8_t  chunk_data[];
 } GLTF_GLB_Chunk;
+
+static bool gltf_parse_json(GLTF_File* file, const char *json_data, size_t json_size)
+{
+    (void)file;
+    (void)json_data;
+    (void)json_size;
+    return true;
+}
 
 static bool gltf_load(const char *filename)
 {
@@ -4687,14 +5140,8 @@ static bool gltf_load(const char *filename)
         bin_chunk = NULL;
     }
 
-    printf(
-        "GLTF: Found JSON chunk of size %u bytes\n > Content: %.*s\n",
-        json_chunk->chunk_length,
-        json_chunk->chunk_length,
-        (const char *)json_chunk->chunk_data);
-    if (bin_chunk) {
-        printf("GLTF: Found BIN chunk of size %u bytes\n", bin_chunk->chunk_length);
-    }
+    GLTF_File file;
+    gltf_parse_json(&file, (const char*)json_chunk->chunk_data, json_chunk->chunk_length);
 
     return true;
 

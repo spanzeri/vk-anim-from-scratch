@@ -34,11 +34,14 @@ target_compile_options(compilation-options INTERFACE
     $<$<C_COMPILER_ID:MSVC>:
       /W4 /WX>)
 
-add_executable(${PROJECT_NAME} src/main.c)
-target_link_libraries(${PROJECT_NAME} PRIVATE Vulkan::Vulkan SDL3::SDL3 compilation-options)
+add_library(common-dependencies INTERFACE)
+target_link_libraries(common-dependencies INTERFACE Vulkan::Vulkan SDL3::SDL3)
 if (NOT WIN32)
-    target_link_libraries(${PROJECT_NAME} PRIVATE m)
+    target_link_libraries(common-dependencies INTERFACE m)
 endif ()
+
+add_executable(${PROJECT_NAME} src/main.c)
+target_link_libraries(${PROJECT_NAME} PUBLIC compilation-options common-dependencies)
 
 message(STATUS "C standard: C${CMAKE_C_STANDARD}")
 message(STATUS "Using SDL3 from: ${SDL3_GIT_REPOSITORY} (${SDL3_GIT_TAG}) (or system if found)")
@@ -93,3 +96,6 @@ add_custom_target(shaders ALL
     COMMENT "Building all shaders (GLSL -> SPIR-V)")
 
 add_dependencies(${PROJECT_NAME} shaders)
+
+add_executable(json_test test/json_test.c)
+target_link_libraries(json_test PRIVATE compilation-options common-dependencies)
