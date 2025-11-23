@@ -70,6 +70,8 @@ typedef struct String {
 
 static String string_from_cstr(const char* cstr);
 static String string_from_buff(const char* buff, size_t len);
+static String string_substring(String str, size_t start, size_t len);
+static String string_from_range(const char* start, const char* end);
 
 static bool string_eql(String a, String b);
 static int  string_cmp(String a, String b);
@@ -191,6 +193,7 @@ typedef enum GPU_Buffer_Usage {
     GPU_BUFFER_USAGE_VERTEX_BUFFER    = 1 << 0,
     GPU_BUFFER_USAGE_INDEX_BUFFER     = 1 << 1,
     GPU_BUFFER_USAGE_UNIFORM_BUFFER   = 1 << 2,
+    GPU_BUFFER_USAGE_TRANSFER_SRC     = 1 << 3,
 } GPU_Buffer_Usage;
 typedef int32_t GPU_Buffer_Usage_Flags;
 
@@ -260,7 +263,10 @@ struct State {
     VkDescriptorSetLayout       scene_descriptor_set_layout;
     VkDescriptorPool            descriptor_pool;
     GPU_Buffer                  scene_info_buffer;
-    Mesh                        mesh;
+    GPU_Buffer                  mesh_staging_buffer;
+    size_t                      mesh_staging_buffer_size;
+    Mesh                        meshes[64];
+    size_t                      mesh_count;
     GPU_Pipeline                triangle_pipeline;
     GPU_Pipeline                mesh_pipeline;
     Mat4                        proj_matrix;
@@ -337,8 +343,12 @@ static void         gpu_buffer_unmap(GPU_Buffer *buffer);
 static bool         pipelines_init(void);
 static void         pipelines_shutdown(void);
 
-static bool         mesh_init(void);
-static void         mesh_shutdown(void);
+static bool         create_gpu_mesh(const Vertex *vertices, size_t vertex_count,
+                                    const uint32_t *indices, size_t index_count,
+                                    Mesh *out_mesh);
+static bool         init_quad_mesh(void);
+static bool         init_meshes_from_gltf(const char *gltf_filename);
+static void         meshes_shutdown(void);
 
 typedef enum {
     JSON_TOK_INVALID,
@@ -366,9 +376,56 @@ typedef struct GLTF_Node        GLTF_Node;
 typedef struct GLTF_Scene       GLTF_Scene;
 typedef struct GLTF_Mesh        GLTF_Mesh;
 typedef struct GLTF_Primitive   GLTF_Primitive;
-typedef struct GLTF_Accessor    GLTF_Accessor;
-typedef struct GLTF_Buffer      GLTF_Buffer;
-typedef struct GLTF_Buffer_View GLTF_Buffer_View;
+
+typedef enum GLTF_Component_Type {
+    GLTF_COMPONENT_TYPE_INVALID        = 0,
+    GLTF_COMPONENT_TYPE_BYTE           = 5120,
+    GLTF_COMPONENT_TYPE_UNSIGNED_BYTE  = 5121,
+    GLTF_COMPONENT_TYPE_SHORT          = 5122,
+    GLTF_COMPONENT_TYPE_UNSIGNED_SHORT = 5123,
+    GLTF_COMPONENT_TYPE_UNSIGNED_INT   = 5125,
+    GLTF_COMPONENT_TYPE_FLOAT          = 5126,
+} GLTF_Component_Type;
+
+typedef enum GLTF_Accessor_Type {
+    GLTF_ACCESSOR_TYPE_INVALID     = 0,
+    GLTF_ACCESSOR_TYPE_SCALAR      = 1,
+    GLTF_ACCESSOR_TYPE_VEC2        = 2,
+    GLTF_ACCESSOR_TYPE_VEC3        = 3,
+    GLTF_ACCESSOR_TYPE_VEC4        = 4,
+    GLTF_ACCESSOR_TYPE_MAT2        = 5,
+    GLTF_ACCESSOR_TYPE_MAT3        = 6,
+    GLTF_ACCESSOR_TYPE_MAT4        = 7,
+} GLTF_Accessor_Type;
+
+typedef struct GLTF_Accessor {
+    String              name;
+    int32_t             buffer_view;
+    size_t              byte_offset;
+    GLTF_Component_Type component_type;
+    GLTF_Accessor_Type  type;
+    bool                normalized;
+    size_t              count;
+    float               min[16];
+    float               max[16];
+    size_t              min_count;
+    size_t              max_count;
+} GLTF_Accessor;
+
+typedef struct GLTF_Buffer_View {
+    String      name;
+    int32_t     buffer;
+    size_t      byte_offset;
+    size_t      byte_length;
+    size_t      byte_stride;
+    uint32_t    target;
+} GLTF_Buffer_View;
+
+typedef struct GLTF_Buffer {
+    String      name;
+    size_t      byte_length;
+    String      uri;
+} GLTF_Buffer;
 
 typedef struct GLTF_JSON_Data {
     JSON_Token* toks;
@@ -439,9 +496,21 @@ struct GLTF_Mesh {
     size_t          primitive_count;
 };
 
+typedef enum GLTF_Attribute_Semantic {
+    GLTF_ATTRIBUTE_SEMANTIC_INVALID = 0,
+    GLTF_ATTRIBUTE_SEMANTIC_POSITION,
+    GLTF_ATTRIBUTE_SEMANTIC_NORMAL,
+    GLTF_ATTRIBUTE_SEMANTIC_TANGENT,
+    GLTF_ATTRIBUTE_SEMANTIC_TEXCOORD,
+    GLTF_ATTRIBUTE_SEMANTIC_COLOR,
+    GLTF_ATTRIBUTE_SEMANTIC_JOINTS,
+    GLTF_ATTRIBUTE_SEMANTIC_WEIGHTS,
+} GLTF_Attribute_Semantic;
+
 typedef struct GLTF_Attribute {
-    String  name;
-    int32_t accessor;
+    GLTF_Attribute_Semantic semantic;
+    int32_t                 index;
+    int32_t                 accessor;
 } GLTF_Attribute;
 
 struct GLTF_Primitive {
@@ -452,39 +521,20 @@ struct GLTF_Primitive {
     int32_t         mode;
 };
 
-struct GLTF_Accessor {
-    String      name;
-    int32_t     buffer_view;
-    size_t      byte_offset;
-    uint32_t    component_type;
-    bool        normalized;
-    size_t      count;
-    String      type;
-    float       min[16];
-    float       max[16];
-    size_t      min_count;
-    size_t      max_count;
-};
+static bool             gltf_load                       (GLTF_Asset* asset, const char *filename);
+static void             gltf_free                       (GLTF_Asset* asset);
+static GLTF_Accessor*   gltf_get_index_accessor         (const GLTF_Asset* asset, GLTF_Primitive* primitive);
+static GLTF_Accessor*   gltf_find_accessor              (const GLTF_Asset* asset, GLTF_Primitive* primitive,
+                                                         GLTF_Attribute_Semantic semantic, int32_t index);
+static size_t           gltf_get_component_type_size    (GLTF_Component_Type component_type);
+static size_t           gltf_get_accessor_type_count    (GLTF_Accessor_Type type);
+static size_t           gltf_get_accessor_element_size  (const GLTF_Accessor* accessor);
+static bool             gltf_read_accessor_floats       (const GLTF_Asset* asset, const GLTF_Accessor* accessor,
+                                                         float* out_floats, size_t max_float_count);
+static bool             gltf_read_accessor_raw          (const GLTF_Asset* asset, const GLTF_Accessor* accessor,
+                                                         void* out_data, size_t data_size);
 
-struct GLTF_Buffer {
-    String      name;
-    size_t      byte_length;
-    String      uri;
-};
-
-struct GLTF_Buffer_View {
-    String      name;
-    int32_t     buffer;
-    size_t      byte_offset;
-    size_t      byte_length;
-    size_t      byte_stride;
-    uint32_t    target;
-};
-
-
-static bool         gltf_load(GLTF_Asset* asset, const char *filename);
-
-int main(void)
+int main(int argc, char **argv)
 {
     if (!SDL_Init(SDL_INIT_VIDEO)) {
         ERR("SDL_Init failed: %s", SDL_GetError());
@@ -509,14 +559,18 @@ int main(void)
         exit(1);
     }
 
-    if (!mesh_init()) {
+    if (!init_quad_mesh()) {
         ERR("mesh_init failed");
         exit(1);
     }
 
-    GLTF_Asset asset = { 0 };
-    if (!gltf_load(&asset, "data/assets/CesiumMan.glb")) {
-        ERR("gltf_load failed");
+    char gltf_filename[1024] = "data/assets/CesiumMan.glb";
+    if (argc >= 2) {
+        snprintf(gltf_filename, sizeof(gltf_filename), "%s", argv[1]);
+    }
+
+    if (!init_meshes_from_gltf(gltf_filename)) {
+        ERR("init_meshes_from_gltf failed");
         exit(1);
     }
 
@@ -558,7 +612,7 @@ int main(void)
     }
 
     pipelines_shutdown();
-    mesh_shutdown();
+    meshes_shutdown();
 
     vk_shutdown();
 
@@ -581,6 +635,18 @@ static String string_from_cstr(const char* cstr)
 static String string_from_buff(const char* buff, size_t len)
 {
     return (String){ .ptr = (char*)buff, .len = len };
+}
+
+static String string_substring(String str, size_t start, size_t len)
+{
+    ASSERT(start + len <= str.len);
+    return (String){ .ptr = str.ptr + start, .len = len };
+}
+
+static String string_from_range(const char* start, const char* end)
+{
+    ASSERT(end >= start);
+    return (String){ .ptr = (char*)start, .len = (size_t)(end - start) };
 }
 
 static bool string_eql(String a, String b)
@@ -4113,6 +4179,7 @@ static void vk_shutdown(void)
         vkDeviceWaitIdle(state.device);
     }
 
+    gpu_buffer_destroy(&state.mesh_staging_buffer);
     gpu_buffer_destroy(&state.scene_info_buffer);
 
     if (state.scene_descriptor_set_layout)
@@ -4292,11 +4359,14 @@ static void vk_draw_geometry(void)
         state.mesh_pipeline.layout,
         0, 1, &frame->scene_descriptor_set,
         0, NULL);
-    VkBuffer vertex_buffers[] = { state.mesh.vertex_buffer.buffer };
-    VkDeviceSize offsets[] = { 0 };
-    vkCmdBindVertexBuffers(cmd, 0, 1, vertex_buffers, offsets);
-    vkCmdBindIndexBuffer(cmd, state.mesh.index_buffer.buffer, 0, VK_INDEX_TYPE_UINT32);
-    vkCmdDrawIndexed(cmd, state.mesh.index_count, 1, 0, 0, 0);
+
+    for (size_t mi = 0; mi < state.mesh_count; ++mi) {
+        VkBuffer vertex_buffers[] = { state.meshes[mi].vertex_buffer.buffer };
+        VkDeviceSize offsets[] = { 0 };
+        vkCmdBindVertexBuffers(cmd, 0, 1, vertex_buffers, offsets);
+        vkCmdBindIndexBuffer(cmd, state.meshes[mi].index_buffer.buffer, 0, VK_INDEX_TYPE_UINT32);
+        vkCmdDrawIndexed(cmd, state.meshes[mi].index_count, 1, 0, 0, 0);
+    }
 
     vkCmdEndRendering(cmd);
 }
@@ -4777,7 +4847,82 @@ static void pipelines_shutdown(void)
     vkDestroyPipelineLayout(state.device, state.mesh_pipeline.layout, state.alloc_cb);
 }
 
-static bool mesh_init(void)
+static bool create_gpu_mesh(
+    const Vertex* vertices, size_t vertex_count,
+    const uint32_t* indices, size_t index_count,
+    Mesh* out_mesh)
+{
+    if (vertex_count == 0 || index_count == 0) {
+        ERR("create_gpu_mesh: No vertex or index data provided");
+        return false;
+    }
+
+    size_t staging_size = (sizeof(Vertex) * vertex_count) + (sizeof(uint32_t) * index_count);
+    if (staging_size > state.mesh_staging_buffer_size) {
+        gpu_buffer_destroy(&state.mesh_staging_buffer);
+        state.mesh_staging_buffer = gpu_buffer_create(staging_size, 0, GPU_BUFFER_MEMORY_USAGE_CPU_TO_GPU);
+        state.mesh_staging_buffer_size = staging_size;
+    }
+
+    GPU_Buffer vertex_buffer = gpu_buffer_create(
+        sizeof(Vertex) * vertex_count,
+        GPU_BUFFER_USAGE_VERTEX_BUFFER,
+        GPU_BUFFER_MEMORY_USAGE_GPU_ONLY);
+    GPU_Buffer index_buffer = gpu_buffer_create(
+        sizeof(uint32_t) * index_count,
+        GPU_BUFFER_USAGE_INDEX_BUFFER,
+        GPU_BUFFER_MEMORY_USAGE_GPU_ONLY);
+    if (vertex_buffer.buffer == VK_NULL_HANDLE || index_buffer.buffer == VK_NULL_HANDLE) {
+        ERR("create_gpu_mesh: Failed to create GPU buffers");
+        gpu_buffer_destroy(&vertex_buffer);
+        gpu_buffer_destroy(&index_buffer);
+        return false;
+    }
+
+    uint8_t *staging_data = (uint8_t *)gpu_buffer_map(&state.mesh_staging_buffer);
+    memcpy(staging_data, vertices, sizeof(Vertex) * vertex_count);
+    memcpy(staging_data + (sizeof(Vertex) * vertex_count), indices, sizeof(uint32_t) * index_count);
+    gpu_buffer_unmap(&state.mesh_staging_buffer);
+
+    // Copy from staging buffer to GPU buffers
+    VkCommandBuffer command_buffer;
+    {
+        VkCommandBufferAllocateInfo cb_ai = vk_make_command_buffer_allocate_info(state.command_pool, 1);
+        VK_CHECK_RET_FALSE(vkAllocateCommandBuffers(state.device, &cb_ai, &command_buffer));
+        VkCommandBufferBeginInfo cb_bi = vk_make_command_buffer_begin_info(VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT);
+        VK_CHECK_RET_FALSE(vkBeginCommandBuffer(command_buffer, &cb_bi));
+        VkBufferCopy copy_vertex_region = {
+            .srcOffset = 0,
+            .dstOffset = 0,
+            .size      = sizeof(Vertex) * vertex_count,
+        };
+        VkBufferCopy copy_index_region = {
+            .srcOffset = sizeof(Vertex) * vertex_count,
+            .dstOffset = 0,
+            .size      = sizeof(uint32_t) * index_count,
+        };
+        vkCmdCopyBuffer(command_buffer, state.mesh_staging_buffer.buffer, vertex_buffer.buffer, 1, &copy_vertex_region);
+        vkCmdCopyBuffer(command_buffer, state.mesh_staging_buffer.buffer, index_buffer.buffer, 1, &copy_index_region);
+        VK_CHECK_RET_FALSE(vkEndCommandBuffer(command_buffer));
+        VkSubmitInfo submit_info = {
+            .sType              = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+            .commandBufferCount = 1,
+            .pCommandBuffers    = &command_buffer,
+        };
+        VK_CHECK_RET_FALSE(vkQueueSubmit(state.graphics_queue, 1, &submit_info, VK_NULL_HANDLE));
+        VK_CHECK_RET_FALSE(vkQueueWaitIdle(state.graphics_queue));
+
+        vkFreeCommandBuffers(state.device, state.command_pool, 1, &command_buffer);
+    }
+
+    out_mesh->vertex_buffer = vertex_buffer;
+    out_mesh->index_buffer  = index_buffer;
+    out_mesh->vertex_count  = vertex_count;
+    out_mesh->index_count   = index_count;
+    return true;
+}
+
+static bool init_quad_mesh(void)
 {
     Vertex vertices[] = {
         { .position = vec3(-0.5f, 0.0f, -0.5f), .color = coloru_to_vec3(coloru(0xA8, 0x00, 0x00, 0xFF)), },// Bottom-left
@@ -4790,78 +4935,161 @@ static bool mesh_init(void)
         2, 1, 3, // Second triangle
     };
 
-    size_t staging_size = sizeof(vertices) + sizeof(indices);
-
-    GPU_Buffer vertex_buffer = gpu_buffer_create(
-        sizeof(vertices),
-        GPU_BUFFER_USAGE_VERTEX_BUFFER,
-        GPU_BUFFER_MEMORY_USAGE_GPU_ONLY);
-    GPU_Buffer index_buffer = gpu_buffer_create(
-        sizeof(indices),
-        GPU_BUFFER_USAGE_INDEX_BUFFER,
-        GPU_BUFFER_MEMORY_USAGE_GPU_ONLY);
-
-    GPU_Buffer staging_buffer = gpu_buffer_create(
-        staging_size,
-        GPU_BUFFER_USAGE_VERTEX_BUFFER,
-        GPU_BUFFER_MEMORY_USAGE_CPU_TO_GPU);
-
-    uint8_t *vertex_data = (uint8_t *)gpu_buffer_map(&staging_buffer);
-    memcpy(vertex_data, vertices, sizeof(vertices));
-    uint32_t *index_data = (uint32_t *)(vertex_data + sizeof(vertices));
-    memcpy(index_data, indices, sizeof(indices));
-    gpu_buffer_unmap(&staging_buffer);
-
-    // Copy from staging buffer to GPU buffers
-    VkCommandBuffer command_buffer;
-    {
-        VkCommandBufferAllocateInfo cb_ai = vk_make_command_buffer_allocate_info(
-            state.command_pool,
-            1);
-        VK_CHECK_RET_FALSE(vkAllocateCommandBuffers(state.device, &cb_ai, &command_buffer));
-        VkCommandBufferBeginInfo cb_bi = vk_make_command_buffer_begin_info(
-            VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT);
-        VK_CHECK_RET_FALSE(vkBeginCommandBuffer(command_buffer, &cb_bi));
-
-        VkBufferCopy copy_vertex_region = {
-            .srcOffset = 0,
-            .dstOffset = 0,
-            .size      = sizeof(vertices),
-        };
-        VkBufferCopy copy_index_region = {
-            .srcOffset = sizeof(vertices),
-            .dstOffset = 0,
-            .size      = sizeof(indices),
-        };
-        vkCmdCopyBuffer(command_buffer, staging_buffer.buffer, vertex_buffer.buffer, 1, &copy_vertex_region);
-        vkCmdCopyBuffer(command_buffer, staging_buffer.buffer, index_buffer.buffer, 1, &copy_index_region);
-        VK_CHECK_RET_FALSE(vkEndCommandBuffer(command_buffer));
-
-        VkSubmitInfo submit_info = {
-            .sType              = VK_STRUCTURE_TYPE_SUBMIT_INFO,
-            .commandBufferCount = 1,
-            .pCommandBuffers    = &command_buffer,
-        };
-        VK_CHECK_RET_FALSE(vkQueueSubmit(state.graphics_queue, 1, &submit_info, VK_NULL_HANDLE));
-        VK_CHECK_RET_FALSE(vkQueueWaitIdle(state.graphics_queue));
-
-        vkFreeCommandBuffers(state.device, state.command_pool, 1, &command_buffer);
-        gpu_buffer_destroy(&staging_buffer);
+    Mesh* mesh = &state.meshes[state.mesh_count];
+    if (!create_gpu_mesh(vertices, COUNTOF(vertices), indices, COUNTOF(indices), mesh)) {
+        return false;
     }
 
-    state.mesh.vertex_buffer = vertex_buffer;
-    state.mesh.index_buffer  = index_buffer;
-    state.mesh.vertex_count  = COUNTOF(vertices);
-    state.mesh.index_count   = COUNTOF(indices);
-
+    state.mesh_count++;
     return true;
 }
 
-static void mesh_shutdown(void)
+static bool init_meshes_from_gltf(const char *gltf_filename)
 {
-    gpu_buffer_destroy(&state.mesh.vertex_buffer);
-    gpu_buffer_destroy(&state.mesh.index_buffer);
-    memset(&state.mesh, 0, sizeof(state.mesh));
+    GLTF_Asset asset = { 0 };
+    if (!gltf_load(&asset, gltf_filename)) {
+        ERR("Failed to load glTF asset: %s", gltf_filename);
+        return false;
+    }
+
+    for (size_t i = 0; i < asset.mesh_count; ++i) {
+        GLTF_Mesh* gltf_mesh = &asset.meshes[i];
+
+        float* temp_floats       = NULL;
+        float* temp_positions    = NULL;
+        float* temp_colors       = NULL;
+        Vertex* temp_vertices    = NULL;
+        size_t temp_vertex_count = 0;
+        uint8_t* temp_index_data = NULL;
+        size_t temp_index_size   = 0;
+        uint32_t* temp_indices   = NULL;
+
+        for (size_t prim_index = 0; prim_index < gltf_mesh->primitive_count; ++prim_index) {
+            GLTF_Primitive* prim = &gltf_mesh->primitives[prim_index];
+            GLTF_Accessor* position_accessor = gltf_find_accessor(&asset, prim, GLTF_ATTRIBUTE_SEMANTIC_POSITION, 0);
+            if (!position_accessor) {
+                ERR("glTF mesh primitive is missing POSITION attribute");
+                continue;
+            }
+            size_t vertex_count = position_accessor->count;
+            if (vertex_count > temp_vertex_count) {
+                temp_floats = realloc(temp_floats, vertex_count * ((3 * sizeof(float)) + (4 * sizeof(float))));
+                temp_vertices = realloc(temp_vertices, vertex_count * sizeof(Vertex));
+                temp_vertex_count = vertex_count;
+                temp_positions = temp_floats;
+                temp_colors    = temp_floats + (vertex_count * 3);
+            }
+
+            if (!gltf_read_accessor_floats(&asset, position_accessor, temp_positions, vertex_count * 3)) {
+                ERR("Failed to read POSITION accessor data");
+                continue;
+            }
+
+            GLTF_Accessor* color_accessor = gltf_find_accessor(&asset, prim, GLTF_ATTRIBUTE_SEMANTIC_COLOR, 0);
+            size_t color_component_count = 0;
+            if (color_accessor) {
+                color_component_count = gltf_get_accessor_type_count(color_accessor->type);
+                if (color_accessor->component_type != GLTF_COMPONENT_TYPE_FLOAT) {
+                    WARN("We currently only support float colors in glTF files");
+                }
+                else if (color_accessor->count != vertex_count) {
+                    WARN("Color accessor count does not match position accessor count");
+                }
+                else {
+                    if (!gltf_read_accessor_floats(
+                            &asset, color_accessor, temp_colors, vertex_count * color_component_count))
+                    {
+                        ERR("Failed to read COLOR accessor data");
+                        continue;
+                    }
+                }
+            }
+
+            // Convert to vertex format
+            for (size_t v = 0; v < vertex_count; ++v) {
+                temp_vertices[v].position = vec3(
+                    temp_positions[v * 3 + 0],
+                    temp_positions[v * 3 + 1],
+                    temp_positions[v * 3 + 2]);
+                if (color_accessor && color_component_count >= 3) {
+                    temp_vertices[v].color = vec3(
+                        temp_colors[v * color_component_count + 0],
+                        temp_colors[v * color_component_count + 1],
+                        temp_colors[v * color_component_count + 2]);
+                } else {
+                    temp_vertices[v].color = vec3(1.0f, 1.0f, 1.0f);
+                }
+            }
+
+            // Read indices
+            GLTF_Accessor* index_accessor = gltf_get_index_accessor(&asset, prim);
+            if (!index_accessor) {
+                ERR("glTF mesh primitive is missing indices");
+                continue;
+            }
+
+            size_t index_data_size = gltf_get_accessor_element_size(index_accessor) * index_accessor->count;
+            size_t index_size = index_accessor->count * sizeof(uint32_t);
+            if (index_data_size > temp_index_size) {
+                temp_index_data = realloc(temp_index_data, index_size);
+                temp_indices = realloc(temp_indices, index_accessor->count * sizeof(uint32_t));
+                temp_index_size = index_data_size;
+            }
+
+            if (!gltf_read_accessor_raw(&asset, index_accessor, temp_index_data, index_size)) {
+                ERR("Failed to read indices accessor data");
+                continue;
+            }
+
+            switch (index_accessor->component_type) {
+                case GLTF_COMPONENT_TYPE_UNSIGNED_BYTE: {
+                    uint8_t* src_indices = (uint8_t*)temp_index_data;
+                    for (size_t idx = 0; idx < index_accessor->count; ++idx) {
+                        temp_indices[idx] = (uint32_t)src_indices[idx];
+                    }
+                } break;
+                case GLTF_COMPONENT_TYPE_UNSIGNED_SHORT: {
+                    uint16_t* src_indices = (uint16_t*)temp_index_data;
+                    for (size_t idx = 0; idx < index_accessor->count; ++idx) {
+                        temp_indices[idx] = (uint32_t)src_indices[idx];
+                    }
+                } break;
+                case GLTF_COMPONENT_TYPE_UNSIGNED_INT: {
+                    uint32_t* src_indices = (uint32_t*)temp_index_data;
+                    for (size_t idx = 0; idx < index_accessor->count; ++idx) {
+                        temp_indices[idx] = src_indices[idx];
+                    }
+                } break;
+                default:
+                    ERR("Unsupported index component type in glTF file");
+                    continue;
+            }
+
+            Mesh* mesh = &state.meshes[state.mesh_count];
+            if (!create_gpu_mesh(temp_vertices, vertex_count, temp_indices, index_accessor->count, mesh)) {
+                ERR("Failed to create GPU mesh from glTF data");
+                continue;
+            }
+            state.mesh_count++;
+        }
+
+        free(temp_floats);
+        free(temp_vertices);
+        free(temp_indices);
+    }
+
+    gltf_free(&asset);
+    return true;
+}
+
+static void meshes_shutdown(void)
+{
+    for (size_t i = 0; i < state.mesh_count; ++i) {
+        gpu_buffer_destroy(&state.meshes[i].vertex_buffer);
+        gpu_buffer_destroy(&state.meshes[i].index_buffer);
+        memset(&state.meshes[i], 0, sizeof(state.meshes[i]));
+    }
+    state.mesh_count = 0;
 }
 
 static bool check_extension(const char *filepath, const char *extension)
@@ -5381,6 +5609,202 @@ error_cleanup:
     return false;
 }
 
+static void gltf_free(GLTF_Asset* asset)
+{
+    if (!asset) {
+        return;
+    }
+
+    // Free dynamically allocated arrays in the asset
+    free(asset->accessors);
+    free(asset->buffer_views);
+    free(asset->buffers);
+    free(asset->meshes);
+    free(asset->nodes);
+    free(asset->scenes);
+
+    memset(asset, 0, sizeof(GLTF_Asset));
+}
+
+static GLTF_Accessor* gltf_get_index_accessor(const GLTF_Asset* asset, GLTF_Primitive* primitive)
+{
+    if (primitive->indices < 0 || (size_t)primitive->indices >= asset->accessor_count) {
+        WARN("GLTF: Invalid index accessor found on primitive");
+        return NULL;
+    }
+
+    return &asset->accessors[primitive->indices];
+}
+
+static GLTF_Accessor* gltf_find_accessor(
+    const GLTF_Asset* asset,
+    GLTF_Primitive* primitive,
+    GLTF_Attribute_Semantic semantic,
+    int32_t index)
+{
+    int32_t accessor_index = -1;
+    for (size_t i = 0; i < primitive->attribute_count; ++i) {
+        if (primitive->attributes[i].semantic == semantic &&
+            primitive->attributes[i].index == index)
+        {
+            accessor_index = primitive->attributes[i].accessor;
+            break;
+        }
+    }
+
+    if (accessor_index < 0 || (size_t)accessor_index >= asset->accessor_count) {
+        return NULL;
+    }
+
+    return &asset->accessors[accessor_index];
+}
+
+static size_t gltf_get_component_type_size(GLTF_Component_Type component_type)
+{
+    switch (component_type) {
+        case GLTF_COMPONENT_TYPE_BYTE:
+        case GLTF_COMPONENT_TYPE_UNSIGNED_BYTE:
+            return 1;
+        case GLTF_COMPONENT_TYPE_SHORT:
+        case GLTF_COMPONENT_TYPE_UNSIGNED_SHORT:
+            return 2;
+        case GLTF_COMPONENT_TYPE_UNSIGNED_INT:
+        case GLTF_COMPONENT_TYPE_FLOAT:
+            return 4;
+        default:
+            ERR("GLTF: Unknown accessor component type: %d", component_type);
+            return 0;
+    }
+}
+
+static size_t gltf_get_accessor_type_count(GLTF_Accessor_Type type)
+{
+    switch (type) {
+        case GLTF_ACCESSOR_TYPE_SCALAR:   return 1;
+        case GLTF_ACCESSOR_TYPE_VEC2:     return 2;
+        case GLTF_ACCESSOR_TYPE_VEC3:     return 3;
+        case GLTF_ACCESSOR_TYPE_VEC4:     return 4;
+        case GLTF_ACCESSOR_TYPE_MAT2:     return 4;
+        case GLTF_ACCESSOR_TYPE_MAT3:     return 9;
+        case GLTF_ACCESSOR_TYPE_MAT4:     return 16;
+        default:
+            ERR("GLTF: Unknown accessor type: %d", type);
+            return 0;
+    }
+}
+
+static size_t gltf_get_accessor_element_size(const GLTF_Accessor* accessor)
+{
+    ASSERT(accessor);
+    if (!accessor) { return 0; }
+
+    return gltf_get_component_type_size(accessor->component_type) *
+           gltf_get_accessor_type_count(accessor->type);
+}
+
+static bool gltf_read_accessor_floats(
+    const GLTF_Asset* asset,
+    const GLTF_Accessor* accessor,
+    float* out_floats,
+    size_t max_float_count)
+{
+    ASSERT(asset);
+    ASSERT(accessor);
+    ASSERT(out_floats);
+
+    if (!asset || !accessor || !out_floats) {
+        return false;
+    }
+
+    size_t element_size = gltf_get_accessor_element_size(accessor);
+    if (element_size == 0) {
+        return false;
+    }
+
+    if (accessor->component_type != GLTF_COMPONENT_TYPE_FLOAT) {
+        WARN("GLTF: The accessor component type is not float");
+        return false;
+    }
+
+    GLTF_Buffer_View* buffer_view = NULL;
+    if (accessor->buffer_view < 0 || (size_t)accessor->buffer_view >= asset->buffer_view_count) {
+        WARN("GLTF: Invalid buffer view index in accessor");
+        return false;
+    }
+    buffer_view = &asset->buffer_views[accessor->buffer_view];
+
+    GLTF_Buffer* buffer = NULL;
+    if (buffer_view->buffer < 0 || (size_t)buffer_view->buffer >= asset->buffer_count) {
+        WARN("GLTF: Invalid buffer index in buffer view");
+        return false;
+    }
+
+    // @TODO: Support sparse buffers
+
+    buffer = &asset->buffers[buffer_view->buffer];
+    size_t accessor_byte_offset = accessor->byte_offset + buffer_view->byte_offset;
+    size_t total_float_count = (accessor->count * element_size) / sizeof(float);
+    if (total_float_count > max_float_count) {
+        WARN("GLTF: Not enough space in output float array");
+        return false;
+    }
+
+    void* src_ptr = buffer->uri.len == 0 ? (asset->bin_data + accessor_byte_offset) : NULL;
+    ASSERT(src_ptr, "TODO: Support external buffer files"); // @TODO:
+
+    if (!src_ptr) {
+        WARN("GLTF: External buffer files are not supported yet");
+        return false;
+    }
+
+    memcpy(out_floats, src_ptr, total_float_count * sizeof(float));
+    return true;
+}
+
+static bool gltf_read_accessor_raw(const GLTF_Asset* asset, const GLTF_Accessor* accessor, void* out_data, size_t data_size)
+{
+    ASSERT(asset);
+    ASSERT(accessor);
+    ASSERT(out_data);
+
+    if (!asset || !accessor || !out_data) {
+        return false;
+    }
+
+    size_t element_size = gltf_get_accessor_element_size(accessor);
+    if (element_size == 0) {
+        return false;
+    }
+    if (element_size * accessor->count > data_size) {
+        WARN("GLTF: Not enough space in output data buffer");
+        return false;
+    }
+
+    GLTF_Buffer_View* buffer_view = NULL;
+    if (accessor->buffer_view < 0 || (size_t)accessor->buffer_view >= asset->buffer_view_count) {
+        WARN("GLTF: Invalid buffer view index in accessor");
+        return false;
+    }
+
+    buffer_view = &asset->buffer_views[accessor->buffer_view];
+    GLTF_Buffer* buffer = NULL;
+    if (buffer_view->buffer < 0 || (size_t)buffer_view->buffer >= asset->buffer_count) {
+        WARN("GLTF: Invalid buffer index in buffer view");
+        return false;
+    }
+    buffer = &asset->buffers[buffer_view->buffer];
+    size_t accessor_byte_offset = accessor->byte_offset + buffer_view->byte_offset;
+    void* src_ptr = buffer->uri.len == 0 ? (asset->bin_data + accessor_byte_offset) : NULL;
+    ASSERT(src_ptr, "TODO: Support external buffer files"); // @TODO:
+    if (!src_ptr) {
+        WARN("GLTF: External buffer files are not supported yet");
+        return false;
+    }
+
+    memcpy(out_data, src_ptr, element_size * accessor->count);
+    return true;
+}
+
 static String gltf_json_to_string(JSON_Token* tok)
 {
     if (tok->kind != JSON_TOK_STRING) {
@@ -5537,22 +5961,25 @@ static bool gltf_json_parse_quat(JSON_Token* tok, Quat* out_quat, GLTF_JSON_Data
     return count == 4;
 }
 
-static bool gltf_json_parse_scenes      (GLTF_Asset* asset, JSON_Token* scenes_tok);
-static bool gltf_json_parse_scene       (GLTF_Asset* asset, GLTF_Scene* scene, JSON_Token* scenes_tok);
-static bool gltf_json_parse_nodes       (GLTF_Asset* asset, JSON_Token* nodes_tok);
-static bool gltf_json_parse_node        (GLTF_Asset* asset, GLTF_Node* node, JSON_Token* node_tok);
-static bool gltf_json_parse_meshes      (GLTF_Asset* asset, JSON_Token* meshes_tok);
-static bool gltf_json_parse_mesh        (GLTF_Asset* asset, GLTF_Mesh* mesh, JSON_Token* mesh_tok);
-static bool gltf_json_parse_primitive   (GLTF_Asset* asset, GLTF_Primitive* primitive, JSON_Token* primitives_tok);
-static bool gltf_json_parse_accessors   (GLTF_Asset* asset, JSON_Token* accessors_tok);
-static bool gltf_json_parse_accessor    (GLTF_Asset* asset, GLTF_Accessor* accessor, JSON_Token* accessor_tok);
-static bool gltf_json_parse_buffers     (GLTF_Asset* asset, JSON_Token* buffers_tok);
-static bool gltf_json_parse_buffer      (GLTF_Asset* asset, GLTF_Buffer* buffer, JSON_Token* buffer_tok);
-static bool gltf_json_parse_buffer_views(GLTF_Asset* asset, JSON_Token* buffer_views_tok);
-static bool gltf_json_parse_buffer_view (GLTF_Asset* asset, GLTF_Buffer_View* buffer_view, JSON_Token* buffer_view_tok);
+static bool gltf_json_parse_scenes          (GLTF_Asset* asset, JSON_Token* scenes_tok);
+static bool gltf_json_parse_scene           (GLTF_Asset* asset, GLTF_Scene* scene, JSON_Token* scenes_tok);
+static bool gltf_json_parse_nodes           (GLTF_Asset* asset, JSON_Token* nodes_tok);
+static bool gltf_json_parse_node            (GLTF_Asset* asset, GLTF_Node* node, JSON_Token* node_tok);
+static bool gltf_json_parse_meshes          (GLTF_Asset* asset, JSON_Token* meshes_tok);
+static bool gltf_json_parse_mesh            (GLTF_Asset* asset, GLTF_Mesh* mesh, JSON_Token* mesh_tok);
+static bool gltf_json_parse_primitive       (GLTF_Asset* asset, GLTF_Primitive* primitive, JSON_Token* primitives_tok);
+static bool gltf_json_parse_accessors       (GLTF_Asset* asset, JSON_Token* accessors_tok);
+static bool gltf_json_parse_accessor        (GLTF_Asset* asset, GLTF_Accessor* accessor, JSON_Token* accessor_tok);
+static bool gltf_json_parse_component_type  (JSON_Token* tok, GLTF_Component_Type* out_type);
+static bool gltf_json_parse_accessor_type   (JSON_Token* tok, GLTF_Accessor_Type* out_type);
+static bool gltf_json_parse_buffers         (GLTF_Asset* asset, JSON_Token* buffers_tok);
+static bool gltf_json_parse_buffer          (GLTF_Asset* asset, GLTF_Buffer* buffer, JSON_Token* buffer_tok);
+static bool gltf_json_parse_buffer_views    (GLTF_Asset* asset, JSON_Token* buffer_views_tok);
+static bool gltf_json_parse_buffer_view     (GLTF_Asset* asset, GLTF_Buffer_View* buffer_view, JSON_Token* buffer_view_tok);
 
 static bool gltf_parse_json(GLTF_Asset* asset, const char *json_data, size_t json_size)
 {
+    // @TODO: Add support for KHR_lights_punctual
     ASSERT(asset);
     memset(asset, 0, sizeof(GLTF_Asset));
 
@@ -5663,33 +6090,34 @@ error_cleanup:
     return false;
 }
 
-#define GLTF_JSON_PARSE_OBJECT_ARRAY(asset, array_tok, array_field, array_count_field, parse_func)                          \
-    ASSERT(asset && array_tok);                                                                                             \
-    ASSERT(asset->array_field == NULL);                                                                                     \
-    if (array_tok->kind != JSON_TOK_ARRAY) {                                                                                \
-        WARN("GLTF: '" #array_field "' is not an array");                                                                   \
-        return false;                                                                                                       \
-    }                                                                                                                       \
-    asset->array_count_field = array_tok->size;                                                                             \
-    asset->array_field      = (typeof(asset->array_field))malloc(sizeof(*(asset->array_field)) * asset->array_count_field); \
-    memset(asset->array_field, 0, sizeof(*(asset->array_field)) * asset->array_count_field);                                \
-    JSON_Token* val_tok = json_get_first_child(array_tok, asset->json.toks, asset->json.tok_count);                         \
-    int index = 0;                                                                                                          \
-    for (; val_tok; val_tok = json_get_next(val_tok, asset->json.toks, asset->json.tok_count)) {                            \
-        typeof(*(asset->array_field))* asset_item = &asset->array_field[index];                                             \
-        if (!parse_func(asset, asset_item, val_tok)) {                                                                      \
-            WARN("GLTF: Failed to parse " #array_field " %d", index);                                                       \
-            free(asset->array_field);                                                                                       \
-            asset->array_field      = NULL;                                                                                 \
-            asset->array_count_field = 0;                                                                                   \
-            return false;                                                                                                   \
-        }                                                                                                                   \
-    }                                                                                                                       \
+#define GLTF_JSON_PARSE_OBJECT_ARRAY(Type, asset, array_tok, array_field, array_count_field, parse_func)    \
+    ASSERT(asset && array_tok);                                                                             \
+    ASSERT(asset->array_field == NULL);                                                                     \
+    if (array_tok->kind != JSON_TOK_ARRAY) {                                                                \
+        WARN("GLTF: '" #array_field "' is not an array");                                                   \
+        return false;                                                                                       \
+    }                                                                                                       \
+    asset->array_count_field = array_tok->size;                                                             \
+    asset->array_field      = (Type*)malloc(sizeof(*(asset->array_field)) * asset->array_count_field);      \
+    memset(asset->array_field, 0, sizeof(*(asset->array_field)) * asset->array_count_field);                \
+    JSON_Token* val_tok = json_get_first_child(array_tok, asset->json.toks, asset->json.tok_count);         \
+    int index = 0;                                                                                          \
+    for (; val_tok; val_tok = json_get_next(val_tok, asset->json.toks, asset->json.tok_count)) {            \
+        Type* asset_item = &asset->array_field[index];                                                      \
+        if (!parse_func(asset, asset_item, val_tok)) {                                                      \
+            WARN("GLTF: Failed to parse " #array_field " %d", index);                                       \
+            free(asset->array_field);                                                                       \
+            asset->array_field      = NULL;                                                                 \
+            asset->array_count_field = 0;                                                                   \
+            return false;                                                                                   \
+        }                                                                                                   \
+        index++;                                                                                            \
+    }                                                                                                       \
     return true
 
 static bool gltf_json_parse_scenes(GLTF_Asset* asset, JSON_Token* scenes_tok)
 {
-    GLTF_JSON_PARSE_OBJECT_ARRAY(asset, scenes_tok, scenes, scene_count, gltf_json_parse_scene);
+    GLTF_JSON_PARSE_OBJECT_ARRAY(GLTF_Scene, asset, scenes_tok, scenes, scene_count, gltf_json_parse_scene);
 }
 
 static bool gltf_json_parse_scene(GLTF_Asset* asset, GLTF_Scene* scene, JSON_Token* scene_tok)
@@ -5741,7 +6169,7 @@ static bool gltf_json_parse_scene(GLTF_Asset* asset, GLTF_Scene* scene, JSON_Tok
 
 static bool gltf_json_parse_nodes(GLTF_Asset* asset, JSON_Token* nodes_tok)
 {
-    GLTF_JSON_PARSE_OBJECT_ARRAY(asset, nodes_tok, nodes, node_count, gltf_json_parse_node);
+    GLTF_JSON_PARSE_OBJECT_ARRAY(GLTF_Node, asset, nodes_tok, nodes, node_count, gltf_json_parse_node);
 }
 
 static bool gltf_json_parse_node(GLTF_Asset* asset, GLTF_Node* node, JSON_Token* node_tok)
@@ -5848,7 +6276,7 @@ static bool gltf_json_parse_node(GLTF_Asset* asset, GLTF_Node* node, JSON_Token*
 
 static bool gltf_json_parse_meshes(GLTF_Asset* asset, JSON_Token* meshes_tok)
 {
-    GLTF_JSON_PARSE_OBJECT_ARRAY(asset, meshes_tok, meshes, mesh_count, gltf_json_parse_mesh);
+    GLTF_JSON_PARSE_OBJECT_ARRAY(GLTF_Mesh, asset, meshes_tok, meshes, mesh_count, gltf_json_parse_mesh);
 }
 
 static bool gltf_json_parse_mesh(GLTF_Asset* asset, GLTF_Mesh* mesh, JSON_Token* mesh_tok)
@@ -5909,6 +6337,77 @@ static bool gltf_json_parse_mesh(GLTF_Asset* asset, GLTF_Mesh* mesh, JSON_Token*
     return true;
 }
 
+static bool gltf_json_parse_attribute_semantic(String name, GLTF_Attribute_Semantic* out_semantic, int32_t* out_index)
+{
+    ASSERT(out_semantic && out_index);
+
+    int32_t index_value = 0;
+    const char* index = NULL;
+    for (int32_t i = (int32_t)name.len - 1; i >= 0; i--) {
+        if (name.ptr[i] == '_') {
+            index = &name.ptr[i];
+            break;
+        }
+    }
+
+    if (name.len > 0 && name.ptr[0] == '_') {
+        WARN("GLTF: Custom attribute semantic is not supported: %.*s", (int)name.len, name.ptr);
+        return false;
+    }
+
+    if (index) {
+        char buffer[16];
+        String index_str = string_from_range(index + 1, name.ptr + name.len);
+        if (index_str.len == 0) {
+            WARN("GLTF: Attribute index is missing: %.*s", (int)name.len, name.ptr);
+            return false;
+        }
+        else if (index_str.len > sizeof(buffer) - 1) {
+            WARN("GLTF: Attribute index is too long: %.*s", (int)name.len, name.ptr);
+            return false;
+        }
+
+        memcpy(buffer, index_str.ptr, index_str.len);
+        buffer[index_str.len] = '\0';
+        char* end = NULL;
+        index_value = (int32_t)strtol(buffer, &end, 10);
+        if (end != buffer + index_str.len) {
+            WARN("GLTF: Failed to parse attribute index: %.*s", (int)index_str.len, index_str.ptr);
+            return false;
+        }
+    }
+
+    String base_name = index ? string_from_range(name.ptr, index) : name;
+    if (string_eql(base_name, string_from_lit("POSITION"))) {
+        *out_semantic = GLTF_ATTRIBUTE_SEMANTIC_POSITION;
+    }
+    else if (string_eql(base_name, string_from_lit("NORMAL"))) {
+        *out_semantic = GLTF_ATTRIBUTE_SEMANTIC_NORMAL;
+    }
+    else if (string_eql(base_name, string_from_lit("TANGENT"))) {
+        *out_semantic = GLTF_ATTRIBUTE_SEMANTIC_TANGENT;
+    }
+    else if (string_eql(base_name, string_from_lit("TEXCOORD"))) {
+        *out_semantic = GLTF_ATTRIBUTE_SEMANTIC_TEXCOORD;
+    }
+    else if (string_eql(base_name, string_from_lit("COLOR"))) {
+        *out_semantic = GLTF_ATTRIBUTE_SEMANTIC_COLOR;
+    }
+    else if (string_eql(base_name, string_from_lit("JOINTS"))) {
+        *out_semantic = GLTF_ATTRIBUTE_SEMANTIC_JOINTS;
+    }
+    else if (string_eql(base_name, string_from_lit("WEIGHTS"))) {
+        *out_semantic = GLTF_ATTRIBUTE_SEMANTIC_WEIGHTS;
+    }
+    else {
+        WARN("GLTF: Unknown attribute semantic: %.*s", (int)name.len, name.ptr);
+        return false;
+    }
+
+    *out_index = index_value;
+    return true;
+}
+
 static bool gltf_json_parse_primitive(GLTF_Asset* asset, GLTF_Primitive* primitive, JSON_Token* primitives_tok)
 {
     ASSERT(asset && primitive && primitives_tok);
@@ -5933,22 +6432,32 @@ static bool gltf_json_parse_primitive(GLTF_Asset* asset, GLTF_Primitive* primiti
             memset(primitive->attributes, 0, sizeof(GLTF_Attribute) * primitive->attribute_count);
 
             int attr_index = 0;
+            bool success = true;
             JSON_Token* attr_key_tok = json_get_first_child(val_tok, asset->json.toks, asset->json.tok_count);
             JSON_Token* attr_val_tok = attr_key_tok ? json_get_next(attr_key_tok, asset->json.toks, asset->json.tok_count) : NULL;
             while (attr_key_tok && attr_val_tok) {
                 String attr_key = gltf_json_to_string(attr_key_tok);
                 GLTF_Attribute* attr = &primitive->attributes[attr_index++];
-                attr->name = attr_key;
+                if (!gltf_json_parse_attribute_semantic(attr_key, &attr->semantic, &attr->index)) {
+                    WARN("GLTF: Failed to parse primitive attribute semantic");
+                    success = false;
+                    break;
+                }
                 if (!gltf_json_parse_int(attr_val_tok, &attr->accessor)) {
                     WARN("GLTF: Failed to parse primitive attribute accessor");
-                    free(primitive->attributes);
-                    primitive->attributes      = NULL;
-                    primitive->attribute_count = 0;
-                    return false;
+                    success = false;
+                    break;
                 }
 
                 attr_key_tok = json_get_next(attr_val_tok, asset->json.toks, asset->json.tok_count);
                 attr_val_tok = attr_key_tok ? json_get_next(attr_key_tok, asset->json.toks, asset->json.tok_count) : NULL;
+            }
+
+            if (!success) {
+                free(primitive->attributes);
+                primitive->attributes      = NULL;
+                primitive->attribute_count = 0;
+                return false;
             }
         }
         else if (string_eql(key, string_from_lit("indices"))) {
@@ -5982,7 +6491,7 @@ static bool gltf_json_parse_primitive(GLTF_Asset* asset, GLTF_Primitive* primiti
 
 static bool gltf_json_parse_accessors(GLTF_Asset* asset, JSON_Token* accessors_tok)
 {
-    GLTF_JSON_PARSE_OBJECT_ARRAY(asset, accessors_tok, accessors, accessor_count, gltf_json_parse_accessor);
+    GLTF_JSON_PARSE_OBJECT_ARRAY(GLTF_Accessor, asset, accessors_tok, accessors, accessor_count, gltf_json_parse_accessor);
 }
 
 static bool gltf_json_parse_accessor(GLTF_Asset* asset, GLTF_Accessor* accessor, JSON_Token* accessor_tok)
@@ -6011,7 +6520,7 @@ static bool gltf_json_parse_accessor(GLTF_Asset* asset, GLTF_Accessor* accessor,
             }
         }
         else if (string_eql(key, string_from_lit("componentType"))) {
-            if (!gltf_json_parse_int(val_tok, (int32_t*)&accessor->component_type)) {
+            if (!gltf_json_parse_component_type(val_tok, &accessor->component_type)) {
                 WARN("GLTF: Failed to parse accessor.componentType");
                 return false;
             }
@@ -6029,7 +6538,10 @@ static bool gltf_json_parse_accessor(GLTF_Asset* asset, GLTF_Accessor* accessor,
             }
         }
         else if (string_eql(key, string_from_lit("type"))) {
-            accessor->type = gltf_json_to_string(val_tok);
+            if (!gltf_json_parse_accessor_type(val_tok, &accessor->type)) {
+                WARN("GLTF: Failed to parse accessor.type");
+                return false;
+            }
         }
         else if (string_eql(key, string_from_lit("min"))) {
             if (!gltf_json_parse_float_array_buff(val_tok, accessor->min, 16, &accessor->min_count, &asset->json)) {
@@ -6054,9 +6566,42 @@ static bool gltf_json_parse_accessor(GLTF_Asset* asset, GLTF_Accessor* accessor,
     return true;
 }
 
+static bool gltf_json_parse_component_type(JSON_Token* tok, GLTF_Component_Type* out_type)
+{
+    int32_t value = 0;
+    if (!gltf_json_parse_int(tok, &value)) {
+        return false;
+    }
+    switch (value) {
+        case 5120: *out_type = GLTF_COMPONENT_TYPE_BYTE;            return true;
+        case 5121: *out_type = GLTF_COMPONENT_TYPE_UNSIGNED_BYTE;   return true;
+        case 5122: *out_type = GLTF_COMPONENT_TYPE_SHORT;           return true;
+        case 5123: *out_type = GLTF_COMPONENT_TYPE_UNSIGNED_SHORT;  return true;
+        case 5125: *out_type = GLTF_COMPONENT_TYPE_UNSIGNED_INT;    return true;
+        case 5126: *out_type = GLTF_COMPONENT_TYPE_FLOAT;           return true;
+        default: return false;
+    }
+}
+
+static bool gltf_json_parse_accessor_type(JSON_Token* tok, GLTF_Accessor_Type* out_type)
+{
+    if (tok->kind != JSON_TOK_STRING) {
+        return false;
+    }
+    String type_str = gltf_json_to_string(tok);
+    if (string_eql(type_str, string_from_lit("SCALAR")))    { *out_type = GLTF_ACCESSOR_TYPE_SCALAR; return true;   }
+    if (string_eql(type_str, string_from_lit("VEC2")))      { *out_type = GLTF_ACCESSOR_TYPE_VEC2;   return true;   }
+    if (string_eql(type_str, string_from_lit("VEC3")))      { *out_type = GLTF_ACCESSOR_TYPE_VEC3;   return true;   }
+    if (string_eql(type_str, string_from_lit("VEC4")))      { *out_type = GLTF_ACCESSOR_TYPE_VEC4;   return true;   }
+    if (string_eql(type_str, string_from_lit("MAT2")))      { *out_type = GLTF_ACCESSOR_TYPE_MAT2;   return true;   }
+    if (string_eql(type_str, string_from_lit("MAT3")))      { *out_type = GLTF_ACCESSOR_TYPE_MAT3;   return true;   }
+    if (string_eql(type_str, string_from_lit("MAT4")))      { *out_type = GLTF_ACCESSOR_TYPE_MAT4;   return true;   }
+    return false;
+}
+
 static bool gltf_json_parse_buffers(GLTF_Asset* asset, JSON_Token* buffers_tok)
 {
-    GLTF_JSON_PARSE_OBJECT_ARRAY(asset, buffers_tok, buffers, buffer_count, gltf_json_parse_buffer);
+    GLTF_JSON_PARSE_OBJECT_ARRAY(GLTF_Buffer, asset, buffers_tok, buffers, buffer_count, gltf_json_parse_buffer);
 }
 
 static bool gltf_json_parse_buffer(GLTF_Asset* asset, GLTF_Buffer* buffer, JSON_Token* buffer_tok)
@@ -6101,7 +6646,7 @@ static bool gltf_json_parse_buffer(GLTF_Asset* asset, GLTF_Buffer* buffer, JSON_
 
 static bool gltf_json_parse_buffer_views(GLTF_Asset* asset, JSON_Token* buffer_views_tok)
 {
-    GLTF_JSON_PARSE_OBJECT_ARRAY(asset, buffer_views_tok, buffer_views, buffer_view_count, gltf_json_parse_buffer_view);
+    GLTF_JSON_PARSE_OBJECT_ARRAY(GLTF_Buffer_View, asset, buffer_views_tok, buffer_views, buffer_view_count, gltf_json_parse_buffer_view);
 }
 
 static bool gltf_json_parse_buffer_view(GLTF_Asset* asset, GLTF_Buffer_View* buffer_view, JSON_Token* buffer_view_tok)
