@@ -174,12 +174,22 @@ static Vec3     coloru_to_vec3(ColorU c);
 static Vec4     coloru_to_vec4(ColorU c);
 static Mat4     mat4_identity(void);
 static Mat4     mat4_perspective(float fov_y_radians, float aspect, float z_near);
-static Mat4     mat4_look_at(Vec3 eye, Vec3 center, Vec3 up);
+static Mat4     mat4_look_at(Vec3 from, Vec3 to, Vec3 up);
+static Mat4     mat4_from_quat(Quat q);
 static Mat4     mat4_from_trs(Vec3 translation, Quat rotation, Vec3 scale);
-static Mat4     mat4_mul(const Mat4 *a, const Mat4 *b);
+static Mat4     mat4_mul_mat4(const Mat4 *a, const Mat4 *b);
 static Vec4     mat4_mul_vec4(const Mat4 *m, Vec4 v);
+static Mat4     mat4_transpose(const Mat4 *m);
+static Mat4     mat4_invert_affine(const Mat4 *m);
+static Mat4     mat4_invert(const Mat4 *m);
 static Quat     quat_identity(void);
 static Quat     quat_normalize(Quat q);
+static Quat     quat_from_axis_angle(Vec3 axis, float angle_radians);
+
+#define mat4_mul(a, b) _Generic((b), \
+    Mat4*: mat4_mul_mat4,         \
+    Vec4: mat4_mul_vec4           \
+)(a, b)
 
 typedef struct Vk_Frame_Data {
     VkCommandBuffer command_buffer;
@@ -220,6 +230,7 @@ typedef struct Mesh {
     GPU_Buffer  index_buffer;
     uint32_t    vertex_count;
     uint32_t    index_count;
+    Mat4        model_matrix;
 } Mesh;
 
 typedef struct Scene_Info {
@@ -372,7 +383,25 @@ struct JSON_Token {
     JSON_Token      *parent;
 };
 
-typedef struct GLTF_Node        GLTF_Node;
+typedef struct GLTF_Node {
+    int32_t     flags;
+    String      name;
+    int32_t     *children;
+    size_t      child_count;
+    int32_t     camera;
+    int32_t     skin;
+    int32_t     mesh;
+    int32_t     parent;
+    union {
+        Mat4    matrix;
+        struct {
+            Vec3    translation;
+            Quat    rotation;
+            Vec3    scale;
+        };
+    };
+} GLTF_Node;
+
 typedef struct GLTF_Scene       GLTF_Scene;
 typedef struct GLTF_Mesh        GLTF_Mesh;
 typedef struct GLTF_Primitive   GLTF_Primitive;
@@ -472,24 +501,6 @@ typedef enum GLTF_Node_Flags {
     GLTF_NODE_FLAG_HAS_SCALE        = 1 << 7,
 } GLTF_Node_Flags;
 
-struct GLTF_Node {
-    int32_t     flags;
-    String      name;
-    int32_t     *children;
-    size_t      child_count;
-    int32_t     camera;
-    int32_t     skin;
-    int32_t     mesh;
-    union {
-        Mat4    matrix;
-        struct {
-            Vec3    translation;
-            Quat    rotation;
-            Vec3    scale;
-        };
-    };
-};
-
 struct GLTF_Mesh {
     String          name;
     GLTF_Primitive  *primitives;
@@ -533,6 +544,8 @@ static bool             gltf_read_accessor_floats       (const GLTF_Asset* asset
                                                          float* out_floats, size_t max_float_count);
 static bool             gltf_read_accessor_raw          (const GLTF_Asset* asset, const GLTF_Accessor* accessor,
                                                          void* out_data, size_t data_size);
+static bool             gltf_node_transform_local       (const GLTF_Asset* asset, int32_t node_index, Mat4* out_matrix);
+static bool             gltf_node_transform_global      (const GLTF_Asset* asset, int32_t node_index, Mat4* out_matrix);
 
 int main(int argc, char **argv)
 {
@@ -566,7 +579,7 @@ int main(int argc, char **argv)
 
     char gltf_filename[1024] = "data/assets/CesiumMan.glb";
     if (argc >= 2) {
-        snprintf(gltf_filename, sizeof(gltf_filename), "%s", argv[1]);
+        snprintf(gltf_filename, sizeof(gltf_filename), "data/assets/%s.glb", argv[1]);
     }
 
     if (!init_meshes_from_gltf(gltf_filename)) {
@@ -575,8 +588,8 @@ int main(int argc, char **argv)
     }
 
     bool should_quit = false;
-    for (;;) {
-        for (SDL_Event e; SDL_PollEvent(&e);) {
+        for (;;) {
+            for (SDL_Event e; SDL_PollEvent(&e);) {
             if ((e.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED && e.window.windowID == SDL_GetWindowID(state.window)) ||
                 (e.type == SDL_EVENT_QUIT))
             {
@@ -601,9 +614,9 @@ int main(int argc, char **argv)
 
         state.proj_matrix = mat4_perspective(deg_to_rad(45.0f), (float)w / (float)h, 0.1f);
         state.view_matrix = mat4_look_at(
-            vec3(0.0f,-3.0f, 5.0f), // eye
-            vec3(0.0f, 0.0f, 0.0f), // center
-            vec3(0.0f, 0.0f, 1.0f)  // up
+            vec3(0.0f, -3.0f, 2.0f), // eye
+            vec3(0.0f,  1.0f, 0.0f), // center
+            vec3(0.0f,  0.0f, 1.0f)  // up
         );
 
         vk_draw_geometry();
@@ -729,7 +742,7 @@ static Vec3 vec3_cross(Vec3 a, Vec3 b)
 static Vec3 vec3_normalize(Vec3 v)
 {
     float len = vec3_length(v);
-    if (fabsf(len) < 1e-6f) {
+    if (fabsf(len) < 1e-8f) {
         return vec3(0.0f, 0.0f, 0.0f);
     }
     return vec3(v.x / len, v.y / len, v.z / len);
@@ -779,30 +792,40 @@ static Mat4 mat4_identity(void)
 
 static Mat4 mat4_perspective(float fov_y_radians, float aspect, float z_near)
 {
-    float f = 1.0f / tanf(fov_y_radians / 2.0f);
+    float f = 1.0f / tanf(fov_y_radians * 0.5f);
     float a = aspect;
     float n = z_near;
 
     return (Mat4){
         .i = vec4(f / a, 0.0f, 0.0f, 0.0f),
-        .j = vec4(0.0f, -f, 0.0f, 0.0f),
+        .j = vec4(0.0f, f, 0.0f, 0.0f),
         .k = vec4(0.0f, 0.0f, 0.0f, -1.0f),
         .t = vec4(0.0f, 0.0f, n, 0.0f),
     };
 }
 
-static Mat4 mat4_look_at(Vec3 eye, Vec3 center, Vec3 up)
+static Mat4 mat4_look_at(Vec3 from, Vec3 to, Vec3 up)
 {
-    Vec3 f = vec3_normalize(vec3_sub(center, eye));
+    Vec3 f = vec3_normalize(vec3_sub(to, from));
     Vec3 s = vec3_normalize(vec3_cross(f, up));
     Vec3 u = vec3_cross(s, f);
+    Vec3 t = vec3(
+        -vec3_dot(s, from),
+        -vec3_dot(u, from),
+         vec3_dot(f, from)
+    );
 
     return (Mat4){
-        .i = vec4(s.x, s.y, s.z, 0.0f),
-        .j = vec4(u.x, u.y, u.z, 0.0f),
-        .k = vec4(-f.x, -f.y, -f.z, 0.0f),
-        .t = vec4(-vec3_dot(s, eye), -vec3_dot(u, eye), vec3_dot(f, eye), 1.0f),
+        .i = vec4(s.x, u.x, -f.x, 0.0f),
+        .j = vec4(s.y, u.y, -f.y, 0.0f),
+        .k = vec4(s.z, u.z, -f.z, 0.0f),
+        .t = vec4(t.x, t.y,  t.z, 1.0f),
     };
+}
+
+static Mat4 mat4_from_quat(Quat q)
+{
+    return mat4_from_trs(vec3(0.0f, 0.0f, 0.0f), q, vec3(1.0f, 1.0f, 1.0f));
 }
 
 static Mat4 mat4_from_trs(Vec3 translation, Quat rotation, Vec3 scale)
@@ -837,13 +860,13 @@ static Mat4 mat4_from_trs(Vec3 translation, Quat rotation, Vec3 scale)
     };
 }
 
-static Mat4 mat4_mul(const Mat4 *a, const Mat4 *b)
+static Mat4 mat4_mul_mat4(const Mat4 *a, const Mat4 *b)
 {
     Mat4 r = { 0 };
-    r.i = mat4_mul_vec4(a, b->i);
-    r.j = mat4_mul_vec4(a, b->j);
-    r.k = mat4_mul_vec4(a, b->k);
-    r.t = mat4_mul_vec4(a, b->t);
+    r.i = mat4_mul(a, b->i);
+    r.j = mat4_mul(a, b->j);
+    r.k = mat4_mul(a, b->k);
+    r.t = mat4_mul(a, b->t);
     return r;
 }
 
@@ -856,6 +879,97 @@ static Vec4 mat4_mul_vec4(const Mat4 *m, Vec4 v)
         m->i.w * v.x + m->j.w * v.y + m->k.w * v.z + m->t.w * v.w);
 }
 
+static Mat4 mat4_transpose(const Mat4 *m)
+{
+    return (Mat4){
+        .i = vec4(m->i.x, m->j.x, m->k.x, m->t.x),
+        .j = vec4(m->i.y, m->j.y, m->k.y, m->t.y),
+        .k = vec4(m->i.z, m->j.z, m->k.z, m->t.z),
+        .t = vec4(m->i.w, m->j.w, m->k.w, m->t.w),
+    };
+}
+
+static Mat4 mat4_invert_affine(const Mat4 *m)
+{
+    Mat4 r = { 0 };
+    // Invert rotation/scale part (upper-left 3x3)
+    Mat4 rot_scale = {
+        .i = vec4(m->i.x, m->i.y, m->i.z, 0.0f),
+        .j = vec4(m->j.x, m->j.y, m->j.z, 0.0f),
+        .k = vec4(m->k.x, m->k.y, m->k.z, 0.0f),
+        .t = vec4(0.0f, 0.0f, 0.0f, 1.0f),
+    };
+    rot_scale = mat4_transpose(&rot_scale); // Assuming orthogonal matrix (no scaling)
+    // Invert translation
+    r.t = vec4(
+        -(rot_scale.i.x * m->t.x + rot_scale.j.x * m->t.y + rot_scale.k.x * m->t.z),
+        -(rot_scale.i.y * m->t.x + rot_scale.j.y * m->t.y + rot_scale.k.y * m->t.z),
+        -(rot_scale.i.z * m->t.x + rot_scale.j.z * m->t.y + rot_scale.k.z * m->t.z),
+        1.0f);
+    r.i = rot_scale.i;
+    r.j = rot_scale.j;
+    r.k = rot_scale.k;
+    return r;
+}
+
+static Mat4 mat4_invert(const Mat4 *m)
+{
+    // Extract matrix elements for readability
+    float m00 = m->i.x, m01 = m->j.x, m02 = m->k.x, m03 = m->t.x;
+    float m10 = m->i.y, m11 = m->j.y, m12 = m->k.y, m13 = m->t.y;
+    float m20 = m->i.z, m21 = m->j.z, m22 = m->k.z, m23 = m->t.z;
+    float m30 = m->i.w, m31 = m->j.w, m32 = m->k.w, m33 = m->t.w;
+
+    // Pre-compute common 2x2 determinants to reduce operations
+    float s0 = m00 * m11 - m10 * m01;
+    float s1 = m00 * m12 - m10 * m02;
+    float s2 = m00 * m13 - m10 * m03;
+    float s3 = m01 * m12 - m11 * m02;
+    float s4 = m01 * m13 - m11 * m03;
+    float s5 = m02 * m13 - m12 * m03;
+
+    float c0 = m20 * m31 - m30 * m21;
+    float c1 = m20 * m32 - m30 * m22;
+    float c2 = m20 * m33 - m30 * m23;
+    float c3 = m21 * m32 - m31 * m22;
+    float c4 = m21 * m33 - m31 * m23;
+    float c5 = m22 * m33 - m32 * m23;
+
+    // Compute determinant
+    float det = s0 * c5 - s1 * c4 + s2 * c3 + s3 * c2 - s4 * c1 + s5 * c0;
+
+    // Check for singularity with appropriate epsilon
+    if (fabsf(det) < 1e-8f) {
+        return mat4_identity(); // Singular matrix
+    }
+
+    float inv_det = 1.0f / det;
+
+    // Compute adjugate matrix and multiply by inverse determinant
+    Mat4 r;
+    r.i.x = ( m11 * c5 - m12 * c4 + m13 * c3) * inv_det;
+    r.i.y = (-m10 * c5 + m12 * c2 - m13 * c1) * inv_det;
+    r.i.z = ( m10 * c4 - m11 * c2 + m13 * c0) * inv_det;
+    r.i.w = (-m10 * c3 + m11 * c1 - m12 * c0) * inv_det;
+
+    r.j.x = (-m01 * c5 + m02 * c4 - m03 * c3) * inv_det;
+    r.j.y = ( m00 * c5 - m02 * c2 + m03 * c1) * inv_det;
+    r.j.z = (-m00 * c4 + m01 * c2 - m03 * c0) * inv_det;
+    r.j.w = ( m00 * c3 - m01 * c1 + m02 * c0) * inv_det;
+
+    r.k.x = ( m31 * s5 - m32 * s4 + m33 * s3) * inv_det;
+    r.k.y = (-m30 * s5 + m32 * s2 - m33 * s1) * inv_det;
+    r.k.z = ( m30 * s4 - m31 * s2 + m33 * s0) * inv_det;
+    r.k.w = (-m30 * s3 + m31 * s1 - m32 * s0) * inv_det;
+
+    r.t.x = (-m21 * s5 + m22 * s4 - m23 * s3) * inv_det;
+    r.t.y = ( m20 * s5 - m22 * s2 + m23 * s1) * inv_det;
+    r.t.z = (-m20 * s4 + m21 * s2 - m23 * s0) * inv_det;
+    r.t.w = ( m20 * s3 - m21 * s1 + m22 * s0) * inv_det;
+
+    return r;
+}
+
 static Quat quat_identity(void)
 {
     return quat(0.0f, 0.0f, 0.0f, 1.0f);
@@ -864,10 +978,23 @@ static Quat quat_identity(void)
 static Quat quat_normalize(Quat q)
 {
     float len = sqrtf(q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w);
-    if (len < 1e-6f) {
+    if (len < 1e-8f) {
         return quat_identity();
     }
     return quat(q.x / len, q.y / len, q.z / len, q.w / len);
+}
+
+static Quat quat_from_axis_angle(Vec3 axis, float angle_radians)
+{
+    Vec3 norm_axis = vec3_normalize(axis);
+    float half_angle = angle_radians * 0.5f;
+    float s = sinf(half_angle);
+    Quat res = quat(
+        norm_axis.x * s,
+        norm_axis.y * s,
+        norm_axis.z * s,
+        cosf(half_angle));
+    return quat_normalize(res);
 }
 
 // Global functions
@@ -4111,7 +4238,7 @@ static bool vk_initialize(bool enable_validation)
                 .binding            = 0,
                 .descriptorType     = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
                 .descriptorCount    = 1,
-                .stageFlags         = VK_SHADER_STAGE_VERTEX_BIT,
+                .stageFlags         = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
                 .pImmutableSamplers = NULL,
             },
         };
@@ -4344,9 +4471,9 @@ static void vk_draw_geometry(void)
 
     // Update scene info buffer for this frame
     Scene_Info *scene_info = (Scene_Info *)gpu_buffer_map(&state.scene_info_buffer) + frame_index;
-    scene_info->view_matrix = state.view_matrix;
-    scene_info->proj_matrix = state.proj_matrix;
-    scene_info->vp_matrix   = mat4_mul(&state.proj_matrix, &state.view_matrix);
+    scene_info->view_matrix     = state.view_matrix;
+    scene_info->proj_matrix     = state.proj_matrix;
+    scene_info->vp_matrix       = mat4_mul_mat4(&state.proj_matrix, &state.view_matrix);
     gpu_buffer_unmap(&state.scene_info_buffer);
 
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, state.triangle_pipeline.handle);
@@ -4365,6 +4492,10 @@ static void vk_draw_geometry(void)
         VkDeviceSize offsets[] = { 0 };
         vkCmdBindVertexBuffers(cmd, 0, 1, vertex_buffers, offsets);
         vkCmdBindIndexBuffer(cmd, state.meshes[mi].index_buffer.buffer, 0, VK_INDEX_TYPE_UINT32);
+
+        vkCmdPushConstants(
+            cmd, state.mesh_pipeline.layout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(Mat4), &state.meshes[mi].model_matrix);
+
         vkCmdDrawIndexed(cmd, state.meshes[mi].index_count, 1, 0, 0, 0);
     }
 
@@ -4789,9 +4920,15 @@ static bool pipelines_init(void)
         ASSERT(vert_shader_module);
         ASSERT(frag_shader_module);
 
+        VkPushConstantRange push_constant_range = {
+            .stageFlags = VK_SHADER_STAGE_VERTEX_BIT,
+            .offset     = 0,
+            .size       = sizeof(Mat4),
+        };
+
         VkPipelineLayoutCreateInfo pipeline_layout_ci = vk_make_pipeline_layout_create_info(
             &state.scene_descriptor_set_layout, 1,
-            NULL, 0);
+            &push_constant_range, 1);
 
         VkPipelineLayout mesh_pipeline_layout;
         VK_CHECK_RET_FALSE(
@@ -4799,6 +4936,7 @@ static bool pipelines_init(void)
 
         pipeline_builder_set_layout(&pipeline_builder, mesh_pipeline_layout);
         pipeline_builder_set_graphics_shader_stages(&pipeline_builder, vert_shader_module, frag_shader_module);
+        pipeline_builder_set_cull_mode(&pipeline_builder, VK_CULL_MODE_BACK_BIT, VK_FRONT_FACE_COUNTER_CLOCKWISE);
         pipeline_builder_add_vertex_input(
             &pipeline_builder,
             (VkVertexInputBindingDescription){
@@ -4939,8 +5077,137 @@ static bool init_quad_mesh(void)
     if (!create_gpu_mesh(vertices, COUNTOF(vertices), indices, COUNTOF(indices), mesh)) {
         return false;
     }
-
+    mesh->model_matrix = mat4_identity();
     state.mesh_count++;
+    return true;
+}
+
+static bool create_mesh_from_gltf(const GLTF_Asset* asset, size_t mesh_index, const Mat4* transform)
+{
+    GLTF_Mesh* gltf_mesh = &asset->meshes[mesh_index];
+
+    float* temp_floats       = NULL;
+    float* temp_positions    = NULL;
+    float* temp_colors       = NULL;
+    Vertex* temp_vertices    = NULL;
+    size_t temp_vertex_count = 0;
+    uint8_t* temp_index_data = NULL;
+    size_t temp_index_size   = 0;
+    uint32_t* temp_indices   = NULL;
+
+    for (size_t prim_index = 0; prim_index < gltf_mesh->primitive_count; ++prim_index) {
+        GLTF_Primitive* prim = &gltf_mesh->primitives[prim_index];
+        GLTF_Accessor* position_accessor = gltf_find_accessor(asset, prim, GLTF_ATTRIBUTE_SEMANTIC_POSITION, 0);
+        if (!position_accessor) {
+            ERR("glTF mesh primitive is missing POSITION attribute");
+            continue;
+        }
+        size_t vertex_count = position_accessor->count;
+        if (vertex_count > temp_vertex_count) {
+            temp_floats = realloc(temp_floats, vertex_count * ((3 * sizeof(float)) + (4 * sizeof(float))));
+            temp_vertices = realloc(temp_vertices, vertex_count * sizeof(Vertex));
+            temp_vertex_count = vertex_count;
+            temp_positions = temp_floats;
+            temp_colors    = temp_floats + (vertex_count * 3);
+        }
+
+        if (!gltf_read_accessor_floats(asset, position_accessor, temp_positions, vertex_count * 3)) {
+            ERR("Failed to read POSITION accessor data");
+            continue;
+        }
+
+        GLTF_Accessor* color_accessor = gltf_find_accessor(asset, prim, GLTF_ATTRIBUTE_SEMANTIC_COLOR, 0);
+        size_t color_component_count = 0;
+        if (color_accessor) {
+            color_component_count = gltf_get_accessor_type_count(color_accessor->type);
+            if (color_accessor->component_type != GLTF_COMPONENT_TYPE_FLOAT) {
+                WARN("We currently only support float colors in glTF files");
+            }
+            else if (color_accessor->count != vertex_count) {
+                WARN("Color accessor count does not match position accessor count");
+            }
+            else {
+                if (!gltf_read_accessor_floats(asset, color_accessor, temp_colors, vertex_count * color_component_count))
+                {
+                    ERR("Failed to read COLOR accessor data");
+                    continue;
+                }
+            }
+        }
+
+        // Convert to vertex format
+        for (size_t v = 0; v < vertex_count; ++v) {
+            temp_vertices[v].position = vec3(
+                temp_positions[v * 3 + 0],
+                temp_positions[v * 3 + 1],
+                temp_positions[v * 3 + 2]);
+            if (color_accessor && color_component_count >= 3) {
+                temp_vertices[v].color = vec3(
+                    temp_colors[v * color_component_count + 0],
+                    temp_colors[v * color_component_count + 1],
+                    temp_colors[v * color_component_count + 2]);
+            } else {
+                temp_vertices[v].color = vec3(1.0f, 1.0f, 1.0f);
+            }
+        }
+
+        // Read indices
+        GLTF_Accessor* index_accessor = gltf_get_index_accessor(asset, prim);
+        if (!index_accessor) {
+            ERR("glTF mesh primitive is missing indices");
+            continue;
+        }
+
+        size_t index_data_size = gltf_get_accessor_element_size(index_accessor) * index_accessor->count;
+        size_t index_size = index_accessor->count * sizeof(uint32_t);
+        if (index_data_size > temp_index_size) {
+            temp_index_data = realloc(temp_index_data, index_size);
+            temp_indices = realloc(temp_indices, index_accessor->count * sizeof(uint32_t));
+            temp_index_size = index_data_size;
+        }
+
+        if (!gltf_read_accessor_raw(asset, index_accessor, temp_index_data, index_size)) {
+            ERR("Failed to read indices accessor data");
+            continue;
+        }
+
+        switch (index_accessor->component_type) {
+            case GLTF_COMPONENT_TYPE_UNSIGNED_BYTE: {
+                uint8_t* src_indices = (uint8_t*)temp_index_data;
+                for (size_t idx = 0; idx < index_accessor->count; ++idx) {
+                    temp_indices[idx] = (uint32_t)src_indices[idx];
+                }
+            } break;
+            case GLTF_COMPONENT_TYPE_UNSIGNED_SHORT: {
+                uint16_t* src_indices = (uint16_t*)temp_index_data;
+                for (size_t idx = 0; idx < index_accessor->count; ++idx) {
+                    temp_indices[idx] = (uint32_t)src_indices[idx];
+                }
+            } break;
+            case GLTF_COMPONENT_TYPE_UNSIGNED_INT: {
+                uint32_t* src_indices = (uint32_t*)temp_index_data;
+                for (size_t idx = 0; idx < index_accessor->count; ++idx) {
+                    temp_indices[idx] = src_indices[idx];
+                }
+            } break;
+            default:
+                ERR("Unsupported index component type in glTF file");
+                continue;
+        }
+
+        Mesh* mesh = &state.meshes[state.mesh_count];
+        if (!create_gpu_mesh(temp_vertices, vertex_count, temp_indices, index_accessor->count, mesh)) {
+            ERR("Failed to create GPU mesh from glTF data");
+            continue;
+        }
+        mesh->model_matrix = *transform;
+        state.mesh_count++;
+    }
+
+    free(temp_floats);
+    free(temp_vertices);
+    free(temp_indices);
+
     return true;
 }
 
@@ -4952,130 +5219,23 @@ static bool init_meshes_from_gltf(const char *gltf_filename)
         return false;
     }
 
-    for (size_t i = 0; i < asset.mesh_count; ++i) {
-        GLTF_Mesh* gltf_mesh = &asset.meshes[i];
+    Quat quat_yup_to_zup = quat_from_axis_angle(vec3(1.0f, 0.0f, 0.0f), deg_to_rad(-90.0f));
+    Mat4 mat_yup_to_zup = mat4_from_quat(quat_yup_to_zup);
 
-        float* temp_floats       = NULL;
-        float* temp_positions    = NULL;
-        float* temp_colors       = NULL;
-        Vertex* temp_vertices    = NULL;
-        size_t temp_vertex_count = 0;
-        uint8_t* temp_index_data = NULL;
-        size_t temp_index_size   = 0;
-        uint32_t* temp_indices   = NULL;
+    for (size_t node_index = 0; node_index < asset.node_count; ++node_index) {
+        GLTF_Node* node = &asset.nodes[node_index];
+        if ((node->flags & GLTF_NODE_FLAG_HAS_MESH) == 0) { continue; }
+        Mat4 node_transform;
+        gltf_node_transform_global(&asset, node_index, &node_transform);
 
-        for (size_t prim_index = 0; prim_index < gltf_mesh->primitive_count; ++prim_index) {
-            GLTF_Primitive* prim = &gltf_mesh->primitives[prim_index];
-            GLTF_Accessor* position_accessor = gltf_find_accessor(&asset, prim, GLTF_ATTRIBUTE_SEMANTIC_POSITION, 0);
-            if (!position_accessor) {
-                ERR("glTF mesh primitive is missing POSITION attribute");
-                continue;
-            }
-            size_t vertex_count = position_accessor->count;
-            if (vertex_count > temp_vertex_count) {
-                temp_floats = realloc(temp_floats, vertex_count * ((3 * sizeof(float)) + (4 * sizeof(float))));
-                temp_vertices = realloc(temp_vertices, vertex_count * sizeof(Vertex));
-                temp_vertex_count = vertex_count;
-                temp_positions = temp_floats;
-                temp_colors    = temp_floats + (vertex_count * 3);
-            }
+        // Convert from glTF Y-up to Z-up
+        node_transform = mat4_mul(&mat_yup_to_zup, &node_transform);
 
-            if (!gltf_read_accessor_floats(&asset, position_accessor, temp_positions, vertex_count * 3)) {
-                ERR("Failed to read POSITION accessor data");
-                continue;
-            }
-
-            GLTF_Accessor* color_accessor = gltf_find_accessor(&asset, prim, GLTF_ATTRIBUTE_SEMANTIC_COLOR, 0);
-            size_t color_component_count = 0;
-            if (color_accessor) {
-                color_component_count = gltf_get_accessor_type_count(color_accessor->type);
-                if (color_accessor->component_type != GLTF_COMPONENT_TYPE_FLOAT) {
-                    WARN("We currently only support float colors in glTF files");
-                }
-                else if (color_accessor->count != vertex_count) {
-                    WARN("Color accessor count does not match position accessor count");
-                }
-                else {
-                    if (!gltf_read_accessor_floats(
-                            &asset, color_accessor, temp_colors, vertex_count * color_component_count))
-                    {
-                        ERR("Failed to read COLOR accessor data");
-                        continue;
-                    }
-                }
-            }
-
-            // Convert to vertex format
-            for (size_t v = 0; v < vertex_count; ++v) {
-                temp_vertices[v].position = vec3(
-                    temp_positions[v * 3 + 0],
-                    temp_positions[v * 3 + 1],
-                    temp_positions[v * 3 + 2]);
-                if (color_accessor && color_component_count >= 3) {
-                    temp_vertices[v].color = vec3(
-                        temp_colors[v * color_component_count + 0],
-                        temp_colors[v * color_component_count + 1],
-                        temp_colors[v * color_component_count + 2]);
-                } else {
-                    temp_vertices[v].color = vec3(1.0f, 1.0f, 1.0f);
-                }
-            }
-
-            // Read indices
-            GLTF_Accessor* index_accessor = gltf_get_index_accessor(&asset, prim);
-            if (!index_accessor) {
-                ERR("glTF mesh primitive is missing indices");
-                continue;
-            }
-
-            size_t index_data_size = gltf_get_accessor_element_size(index_accessor) * index_accessor->count;
-            size_t index_size = index_accessor->count * sizeof(uint32_t);
-            if (index_data_size > temp_index_size) {
-                temp_index_data = realloc(temp_index_data, index_size);
-                temp_indices = realloc(temp_indices, index_accessor->count * sizeof(uint32_t));
-                temp_index_size = index_data_size;
-            }
-
-            if (!gltf_read_accessor_raw(&asset, index_accessor, temp_index_data, index_size)) {
-                ERR("Failed to read indices accessor data");
-                continue;
-            }
-
-            switch (index_accessor->component_type) {
-                case GLTF_COMPONENT_TYPE_UNSIGNED_BYTE: {
-                    uint8_t* src_indices = (uint8_t*)temp_index_data;
-                    for (size_t idx = 0; idx < index_accessor->count; ++idx) {
-                        temp_indices[idx] = (uint32_t)src_indices[idx];
-                    }
-                } break;
-                case GLTF_COMPONENT_TYPE_UNSIGNED_SHORT: {
-                    uint16_t* src_indices = (uint16_t*)temp_index_data;
-                    for (size_t idx = 0; idx < index_accessor->count; ++idx) {
-                        temp_indices[idx] = (uint32_t)src_indices[idx];
-                    }
-                } break;
-                case GLTF_COMPONENT_TYPE_UNSIGNED_INT: {
-                    uint32_t* src_indices = (uint32_t*)temp_index_data;
-                    for (size_t idx = 0; idx < index_accessor->count; ++idx) {
-                        temp_indices[idx] = src_indices[idx];
-                    }
-                } break;
-                default:
-                    ERR("Unsupported index component type in glTF file");
-                    continue;
-            }
-
-            Mesh* mesh = &state.meshes[state.mesh_count];
-            if (!create_gpu_mesh(temp_vertices, vertex_count, temp_indices, index_accessor->count, mesh)) {
-                ERR("Failed to create GPU mesh from glTF data");
-                continue;
-            }
-            state.mesh_count++;
+        if (!create_mesh_from_gltf(&asset, node->mesh, &node_transform)) {
+            WARN("Failed to create mesh from glTF node");
+            gltf_free(&asset);
+            return false;
         }
-
-        free(temp_floats);
-        free(temp_vertices);
-        free(temp_indices);
     }
 
     gltf_free(&asset);
@@ -5805,6 +5965,60 @@ static bool gltf_read_accessor_raw(const GLTF_Asset* asset, const GLTF_Accessor*
     return true;
 }
 
+static bool gltf_node_transform_local(const GLTF_Asset* asset, int32_t node_index, Mat4* out_matrix)
+{
+    ASSERT(asset);
+
+    *out_matrix = mat4_identity();
+
+    if (node_index < 0 || (size_t)node_index >= asset->node_count) {
+        return false;
+    }
+
+    GLTF_Node* node = &asset->nodes[node_index];
+    if (node->flags & GLTF_NODE_FLAG_HAS_MATRIX) {
+        *out_matrix = node->matrix;
+    }
+    else {
+        Vec3 translation = node->flags & GLTF_NODE_FLAG_HAS_TRANSLATION ? node->translation : vec3(0.0f, 0.0f, 0.0f);
+        Quat rotation    = node->flags & GLTF_NODE_FLAG_HAS_ROTATION    ? node->rotation    : quat_identity();
+        Vec3 scale       = node->flags & GLTF_NODE_FLAG_HAS_SCALE       ? node->scale       : vec3(1.0f, 1.0f, 1.0f);
+        *out_matrix = mat4_from_trs(translation, rotation, scale);
+    }
+
+    return true;
+}
+
+static bool gltf_node_transform_global(const GLTF_Asset* asset, int32_t node_index, Mat4* out_matrix)
+{
+    ASSERT(asset);
+
+    *out_matrix = mat4_identity();
+
+    if (node_index < 0 || (size_t)node_index >= asset->node_count) {
+        return false;
+    }
+
+    Mat4 local_matrix;
+    if (!gltf_node_transform_local(asset, node_index, &local_matrix)) {
+        return false;
+    }
+
+    GLTF_Node* node = &asset->nodes[node_index];
+    while (node->parent >= 0) {
+        Mat4 parent_matrix;
+        if (!gltf_node_transform_local(asset, node->parent, &parent_matrix)) {
+            return false;
+        }
+        local_matrix = mat4_mul_mat4(&parent_matrix, &local_matrix);
+        node = &asset->nodes[node->parent];
+    }
+
+    *out_matrix = local_matrix;
+
+    return true;
+}
+
 static String gltf_json_to_string(JSON_Token* tok)
 {
     if (tok->kind != JSON_TOK_STRING) {
@@ -5977,6 +6191,33 @@ static bool gltf_json_parse_buffer          (GLTF_Asset* asset, GLTF_Buffer* buf
 static bool gltf_json_parse_buffer_views    (GLTF_Asset* asset, JSON_Token* buffer_views_tok);
 static bool gltf_json_parse_buffer_view     (GLTF_Asset* asset, GLTF_Buffer_View* buffer_view, JSON_Token* buffer_view_tok);
 
+static bool gltf_create_node_hierarchy(GLTF_Asset* asset)
+{
+    ASSERT(asset);
+    if (!asset) {
+        return false;
+    }
+
+    for (size_t i = 0; i < asset->node_count; ++i) {
+        asset->nodes[i].parent = -1;
+    }
+
+    for (size_t i = 0; i < asset->node_count; ++i) {
+        GLTF_Node* node = &asset->nodes[i];
+        for (size_t j = 0; j < node->child_count; ++j) {
+            int32_t child_index = node->children[j];
+            if (child_index < 0 || (size_t)child_index >= asset->node_count) {
+                WARN("GLTF: Invalid child node index %d in node %zu", child_index, i);
+                return false;
+            }
+            GLTF_Node* child_node = &asset->nodes[child_index];
+            child_node->parent = (int32_t)i;
+        }
+    }
+
+    return true;
+}
+
 static bool gltf_parse_json(GLTF_Asset* asset, const char *json_data, size_t json_size)
 {
     // @TODO: Add support for KHR_lights_punctual
@@ -6046,6 +6287,10 @@ static bool gltf_parse_json(GLTF_Asset* asset, const char *json_data, size_t jso
         else if (string_eql(key, string_from_lit("nodes"))) {
             if (!gltf_json_parse_nodes(asset, val_tok)) {
                 WARN("GLTF: Failed to parse 'nodes'");
+                goto error_cleanup;
+            }
+            if (!gltf_create_node_hierarchy(asset)) {
+                WARN("GLTF: Failed to create node hierarchy");
                 goto error_cleanup;
             }
         }
