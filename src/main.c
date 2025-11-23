@@ -61,6 +61,19 @@
 #define CLAMP(v, lo, hi)    (MIN(MAX((v), (lo)), (hi)))
 #define SATURATE(v)         CLAMP((v), 0, 1)
 
+typedef struct String {
+    char    *ptr;
+    size_t  len;
+} String;
+
+#define string_from_lit(lit) string_from_buff((lit), sizeof(lit) - 1)
+
+static String string_from_cstr(const char* cstr);
+static String string_from_buff(const char* buff, size_t len);
+
+static bool string_eql(String a, String b);
+static int  string_cmp(String a, String b);
+
 #define MAX_SWAPCHAIN_IMAGES 4
 #define MAX_FRAMES_IN_FLIGHT 3
 
@@ -124,8 +137,9 @@ typedef union Mat4 {
     float c[16];
 } Mat4;
 
-typedef struct Quat {
-    float x, y, z, w;
+typedef union Quat {
+    struct { float x, y, z, w; };
+    float c[4];
 } Quat;
 
 static float    deg_to_rad(float degrees);
@@ -133,6 +147,7 @@ static float    deg_to_rad(float degrees);
 static Vec2     vec2(float x, float y);
 static Vec3     vec3(float x, float y, float z);
 static Vec4     vec4(float x, float y, float z, float w);
+static Quat     quat(float x, float y, float z, float w);
 
 static float    vec2_length(Vec2 v);
 static float    vec3_length(Vec3 v);
@@ -161,6 +176,7 @@ static Mat4     mat4_look_at(Vec3 eye, Vec3 center, Vec3 up);
 static Mat4     mat4_from_trs(Vec3 translation, Quat rotation, Vec3 scale);
 static Mat4     mat4_mul(const Mat4 *a, const Mat4 *b);
 static Vec4     mat4_mul_vec4(const Mat4 *m, Vec4 v);
+static Quat     quat_identity(void);
 static Quat     quat_normalize(Quat q);
 
 typedef struct Vk_Frame_Data {
@@ -324,33 +340,149 @@ static void         pipelines_shutdown(void);
 static bool         mesh_init(void);
 static void         mesh_shutdown(void);
 
-// =====================================
-// GLTF
-// =====================================
+typedef enum {
+    JSON_TOK_INVALID,
+    JSON_TOK_OBJECT,
+    JSON_TOK_ARRAY,
+    JSON_TOK_STRING,
+    JSON_TOK_INTEGER,
+    JSON_TOK_FLOAT,
+    JSON_TOK_TRUE,
+    JSON_TOK_FALSE,
+    JSON_TOK_NULL,
+} JSON_Token_Kind;
 
-typedef struct GLTF_Node GLTF_Node;
-typedef struct GLTF_Scene GLTF_Scene;
+typedef struct JSON_Token JSON_Token;
 
-typedef struct GLTF_String {
-    const char  *data;
-    size_t      length;
-} GLTF_String;
+struct JSON_Token {
+    JSON_Token_Kind kind;
+    int             size;
+    const char      *start;
+    const char      *end;
+    JSON_Token      *parent;
+};
 
-typedef struct GLTF_File {
-    GLTF_Node   *nodes;
-    size_t      node_count;
-    GLTF_Scene  *scenes;
-    size_t      scene_count;
-    int         scene;
-} GLTF_File;
+typedef struct GLTF_Node        GLTF_Node;
+typedef struct GLTF_Scene       GLTF_Scene;
+typedef struct GLTF_Mesh        GLTF_Mesh;
+typedef struct GLTF_Primitive   GLTF_Primitive;
+typedef struct GLTF_Accessor    GLTF_Accessor;
+typedef struct GLTF_Buffer      GLTF_Buffer;
+typedef struct GLTF_Buffer_View GLTF_Buffer_View;
 
-typedef struct GLTF_Scene {
+typedef struct GLTF_JSON_Data {
+    JSON_Token* toks;
+    int         tok_count;
+} GLTF_JSON_Data;
+
+typedef struct GLTF_Asset {
+    GLTF_JSON_Data      json;
+    String              version;
+    String              min_version;
+    int                 scene;
+    GLTF_Node           *nodes;
+    size_t              node_count;
+    GLTF_Scene          *scenes;
+    size_t              scene_count;
+    GLTF_Mesh           *meshes;
+    size_t              mesh_count;
+    GLTF_Accessor       *accessors;
+    size_t              accessor_count;
+    GLTF_Buffer         *buffers;
+    size_t              buffer_count;
+    GLTF_Buffer_View    *buffer_views;
+    size_t              buffer_view_count;
+
+    size_t              bin_size;
+    uint8_t             *bin_data;
+} GLTF_Asset;
+
+struct GLTF_Scene {
     int         *nodes;
     size_t      node_count;
-    GLTF_String name;
-} GLTF_Scene;
+    String      name;
+};
 
-static bool         gltf_load(const char *filename);
+typedef enum GLTF_Node_Flags {
+    GLTF_NODE_FLAG_NONE             = 0,
+    GLTF_NODE_FLAG_HAS_MESH         = 1 << 0,
+    GLTF_NODE_FLAG_HAS_CAMERA       = 1 << 1,
+    GLTF_NODE_FLAG_HAS_SKIN         = 1 << 2,
+    GLTF_NODE_FLAG_HAS_WEIGHTS      = 1 << 3,
+    GLTF_NODE_FLAG_HAS_MATRIX       = 1 << 4,
+    GLTF_NODE_FLAG_HAS_TRANSLATION  = 1 << 5,
+    GLTF_NODE_FLAG_HAS_ROTATION     = 1 << 6,
+    GLTF_NODE_FLAG_HAS_SCALE        = 1 << 7,
+} GLTF_Node_Flags;
+
+struct GLTF_Node {
+    int32_t     flags;
+    String      name;
+    int32_t     *children;
+    size_t      child_count;
+    int32_t     camera;
+    int32_t     skin;
+    int32_t     mesh;
+    union {
+        Mat4    matrix;
+        struct {
+            Vec3    translation;
+            Quat    rotation;
+            Vec3    scale;
+        };
+    };
+};
+
+struct GLTF_Mesh {
+    String          name;
+    GLTF_Primitive  *primitives;
+    size_t          primitive_count;
+};
+
+typedef struct GLTF_Attribute {
+    String  name;
+    int32_t accessor;
+} GLTF_Attribute;
+
+struct GLTF_Primitive {
+    GLTF_Attribute  *attributes;
+    size_t          attribute_count;
+    int32_t         indices;
+    int32_t         material;
+    int32_t         mode;
+};
+
+struct GLTF_Accessor {
+    String      name;
+    int32_t     buffer_view;
+    size_t      byte_offset;
+    uint32_t    component_type;
+    bool        normalized;
+    size_t      count;
+    String      type;
+    float       min[16];
+    float       max[16];
+    size_t      min_count;
+    size_t      max_count;
+};
+
+struct GLTF_Buffer {
+    String      name;
+    size_t      byte_length;
+    String      uri;
+};
+
+struct GLTF_Buffer_View {
+    String      name;
+    int32_t     buffer;
+    size_t      byte_offset;
+    size_t      byte_length;
+    size_t      byte_stride;
+    uint32_t    target;
+};
+
+
+static bool         gltf_load(GLTF_Asset* asset, const char *filename);
 
 int main(void)
 {
@@ -382,11 +514,11 @@ int main(void)
         exit(1);
     }
 
-    if (!gltf_load("data/assets/CesiumMan.glb")) {
+    GLTF_Asset asset = { 0 };
+    if (!gltf_load(&asset, "data/assets/CesiumMan.glb")) {
         ERR("gltf_load failed");
         exit(1);
     }
-
 
     bool should_quit = false;
     for (;;) {
@@ -436,6 +568,45 @@ int main(void)
     return 0;
 }
 
+// =====================================
+// String functions
+// =====================================
+
+static String string_from_cstr(const char* cstr)
+{
+    size_t len = strlen(cstr);
+    return string_from_buff(cstr, len);
+}
+
+static String string_from_buff(const char* buff, size_t len)
+{
+    return (String){ .ptr = (char*)buff, .len = len };
+}
+
+static bool string_eql(String a, String b)
+{
+    if (a.len != b.len) {
+        return false;
+    }
+    return memcmp(a.ptr, b.ptr, a.len) == 0;
+}
+
+static int string_cmp(String a, String b)
+{
+    size_t min_len = MIN(a.len, b.len);
+    int cmp = memcmp(a.ptr, b.ptr, min_len);
+    if (cmp != 0) {
+        return cmp;
+    }
+    if (a.len < b.len) { return -1; }
+    if (a.len > b.len) { return  1; }
+    return 0;
+}
+
+// =====================================
+// Math functions
+// =====================================
+
 static float deg_to_rad(float degrees)
 {
     return degrees * (3.14159265358979323846f / 180.0f);
@@ -454,6 +625,11 @@ static Vec3 vec3(float x, float y, float z)
 static Vec4 vec4(float x, float y, float z, float w)
 {
     return (Vec4){ .x = x, .y = y, .z = z, .w = w };
+}
+
+static Quat quat(float x, float y, float z, float w)
+{
+    return (Quat){ .x = x, .y = y, .z = z, .w = w };
 }
 
 static float vec2_length(Vec2 v)
@@ -614,13 +790,18 @@ static Vec4 mat4_mul_vec4(const Mat4 *m, Vec4 v)
         m->i.w * v.x + m->j.w * v.y + m->k.w * v.z + m->t.w * v.w);
 }
 
+static Quat quat_identity(void)
+{
+    return quat(0.0f, 0.0f, 0.0f, 1.0f);
+}
+
 static Quat quat_normalize(Quat q)
 {
     float len = sqrtf(q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w);
     if (len < 1e-6f) {
-        return (Quat){ 0.0f, 0.0f, 0.0f, 1.0f };
+        return quat_identity();
     }
-    return (Quat){ q.x / len, q.y / len, q.z / len, q.w / len };
+    return quat(q.x / len, q.y / len, q.z / len, q.w / len);
 }
 
 // Global functions
@@ -4698,28 +4879,6 @@ static bool check_extension(const char *filepath, const char *extension)
 // JSON
 // =====================================
 
-typedef enum {
-    JSON_TOK_INVALID,
-    JSON_TOK_OBJECT,
-    JSON_TOK_ARRAY,
-    JSON_TOK_STRING,
-    JSON_TOK_INTEGER,
-    JSON_TOK_FLOAT,
-    JSON_TOK_TRUE,
-    JSON_TOK_FALSE,
-    JSON_TOK_NULL,
-} JSON_Token_Kind;
-
-typedef struct JSON_Token JSON_Token;
-
-struct JSON_Token {
-    JSON_Token_Kind kind;
-    int             size;
-    const char      *start;
-    const char      *end;
-    JSON_Token      *parent;
-};
-
 typedef struct JSON_Parser {
     const char  *data;
     size_t      size;
@@ -4753,10 +4912,14 @@ static JSON_Token* json_alloc_token(
 
 static int json_parse(JSON_Parser* p, JSON_Token* toks, int tok_count)
 {
+    p->offset = 0;
+    p->next_tok = 0;
+
     JSON_Token* curr = NULL;
-    bool trailing_comma = false;
-    bool expected_value = false;
-    bool last_was_colon = false;
+    bool found_comma = false;
+    bool prev_was_comma = false;
+    bool found_colon = false;
+    bool prev_was_colon = false;
     int open_objects = 0;
     int open_arrays = 0;
 
@@ -4766,13 +4929,15 @@ static int json_parse(JSON_Parser* p, JSON_Token* toks, int tok_count)
             continue;
         }
 
-        expected_value = trailing_comma || last_was_colon;
-        trailing_comma = false;
-        last_was_colon = false;
+        prev_was_comma = found_comma; found_comma = false;
+        prev_was_colon = found_colon; found_colon = false;
 
         switch (c) {
             case '{': {
-                if (expected_value && curr && (curr->kind != JSON_TOK_ARRAY)) {
+                if (prev_was_comma && curr && (curr->kind != JSON_TOK_ARRAY)) {
+                    return JSON_UNEXPECTED_TOKEN;
+                }
+                if (prev_was_colon && curr && (curr->kind != JSON_TOK_OBJECT)) {
                     return JSON_UNEXPECTED_TOKEN;
                 }
                 open_objects += 1;
@@ -4781,7 +4946,7 @@ static int json_parse(JSON_Parser* p, JSON_Token* toks, int tok_count)
             } break;
 
             case '}': {
-                if (expected_value)
+                if (prev_was_comma || prev_was_colon)
                     return JSON_UNEXPECTED_TOKEN;
                 if (p->next_tok == 0)
                     return JSON_UNMATCHED_BRACE;
@@ -4796,7 +4961,10 @@ static int json_parse(JSON_Parser* p, JSON_Token* toks, int tok_count)
             } break;
 
             case '[': {
-                if (expected_value && curr && (curr->kind != JSON_TOK_ARRAY)) {
+                if (prev_was_comma && curr && (curr->kind != JSON_TOK_ARRAY)) {
+                    return JSON_UNEXPECTED_TOKEN;
+                }
+                if (prev_was_colon && curr && (curr->kind != JSON_TOK_OBJECT)) {
                     return JSON_UNEXPECTED_TOKEN;
                 }
                 open_arrays += 1;
@@ -4805,7 +4973,7 @@ static int json_parse(JSON_Parser* p, JSON_Token* toks, int tok_count)
             } break;
 
             case ']': {
-                if (expected_value)
+                if (prev_was_comma || prev_was_colon)
                     return JSON_UNEXPECTED_TOKEN;
                 if (p->next_tok == 0)
                     return JSON_MISSING_ROOT_OBJECT;
@@ -4828,7 +4996,10 @@ static int json_parse(JSON_Parser* p, JSON_Token* toks, int tok_count)
             } break;
 
             case 't': case 'f': case 'n': {
-                if (expected_value && curr && (curr->kind != JSON_TOK_ARRAY)) {
+                if (prev_was_comma && curr && (curr->kind != JSON_TOK_ARRAY)) {
+                    return JSON_UNEXPECTED_TOKEN;
+                }
+                if (prev_was_colon && curr && (curr->kind != JSON_TOK_OBJECT)) {
                     return JSON_UNEXPECTED_TOKEN;
                 }
                 if (curr && (curr->kind == JSON_TOK_OBJECT)) {
@@ -4845,7 +5016,10 @@ static int json_parse(JSON_Parser* p, JSON_Token* toks, int tok_count)
             case '-':
             case '0': case '1': case '2': case '3': case '4':
             case '5': case '6': case '7': case '8': case '9': {
-                if (expected_value && curr && (curr->kind != JSON_TOK_ARRAY)) {
+                if (prev_was_comma && curr && (curr->kind != JSON_TOK_ARRAY)) {
+                    return JSON_UNEXPECTED_TOKEN;
+                }
+                if (prev_was_colon && curr && (curr->kind != JSON_TOK_OBJECT)) {
                     return JSON_UNEXPECTED_TOKEN;
                 }
                 if (curr && (curr->kind == JSON_TOK_OBJECT)) {
@@ -4860,7 +5034,7 @@ static int json_parse(JSON_Parser* p, JSON_Token* toks, int tok_count)
             } break;
 
             case ':': {
-                if (expected_value)
+                if (prev_was_comma || prev_was_colon)
                     return JSON_UNEXPECTED_TOKEN;
                 if (curr != NULL && curr->kind != JSON_TOK_OBJECT)
                     return JSON_UNEXPECTED_TOKEN;
@@ -4874,24 +5048,23 @@ static int json_parse(JSON_Parser* p, JSON_Token* toks, int tok_count)
                         return JSON_MISSING_KEY;
                     }
                 }
-                last_was_colon = true;
+                found_colon = true;
             } break;
 
             case ',': {
-                if (expected_value)
+                if (prev_was_comma || prev_was_colon)
                     return JSON_UNEXPECTED_TOKEN;
-                trailing_comma = true;
+                found_comma = true;
             } break;
         }
 
-        expected_value = false;
+        prev_was_comma = prev_was_colon = false;
     }
 
     if (open_objects != 0)  return JSON_UNMATCHED_BRACE;
     if (open_arrays != 0)   return JSON_UNMATCHED_SQUARE_BRACKET;
-    if (expected_value)     return JSON_UNEXPECTED_END_OF_INPUT;
-    if (trailing_comma)     return JSON_UNEXPECTED_END_OF_INPUT;
-    if (last_was_colon)     return JSON_UNEXPECTED_END_OF_INPUT;
+    if (found_comma)        return JSON_UNEXPECTED_END_OF_INPUT;
+    if (found_colon)        return JSON_UNEXPECTED_END_OF_INPUT;
     return p->next_tok;
 }
 
@@ -5068,6 +5241,60 @@ static JSON_Token* json_alloc_token(JSON_Parser* p, JSON_Token* toks, int tok_co
     return tok;
 }
 
+static JSON_Token* json_get_next(JSON_Token* tok, JSON_Token* toks, int tok_count)
+{
+    if (!tok) {
+        return NULL;
+    }
+    JSON_Token* end = &toks[tok_count];
+    if (tok->parent == NULL || tok + 1 >= end) {
+        return NULL;
+    }
+    JSON_Token* next = tok + 1;
+    while (next->parent != tok->parent && next != end) next++;
+    return (next == end) ? NULL : next;
+}
+
+static JSON_Token* json_get_first_child(JSON_Token* tok, JSON_Token* toks, int tok_count)
+{
+    JSON_Token* end = &toks[tok_count];
+    if (tok + 1 >= end || tok->size == 0) {
+        return NULL;
+    }
+    JSON_Token* child = tok + 1;
+    if (child->parent != tok) {
+        return NULL;
+    }
+    return child;
+}
+
+static bool json_to_int(JSON_Token* tok, int32_t* out_val)
+{
+    if (tok->kind != JSON_TOK_INTEGER) {
+        return false;
+    }
+    size_t len = tok->end - tok->start;
+    size_t i = 0;
+    *out_val = 0;
+    bool negative = false;
+    if (tok->start[i] == '-') {
+        negative = true;
+        i++;
+    }
+
+    for (; i < len; i++) {
+        char c = tok->start[i];
+        if (c < '0' || c > '9') { return false; }
+        *out_val = (*out_val * 10) + (c - '0');
+    }
+
+    if (negative) {
+        *out_val = -(*out_val);
+    }
+
+    return true;
+}
+
 // =====================================
 // glTF
 // =====================================
@@ -5084,16 +5311,13 @@ typedef struct GLTF_GLB_Chunk {
     uint8_t  chunk_data[];
 } GLTF_GLB_Chunk;
 
-static bool gltf_parse_json(GLTF_File* file, const char *json_data, size_t json_size)
-{
-    (void)file;
-    (void)json_data;
-    (void)json_size;
-    return true;
-}
+static bool gltf_parse_json(GLTF_Asset* file, const char *json_data, size_t json_size);
 
-static bool gltf_load(const char *filename)
+static bool gltf_load(GLTF_Asset* asset, const char *filename)
 {
+    ASSERT(asset != NULL);
+    ASSERT(filename != NULL);
+
     if (!check_extension(filename, ".glb")) {
         ERR("GLTF: Only .glb files are supported in this example (at least for now)");
         return false;
@@ -5133,15 +5357,22 @@ static bool gltf_load(const char *filename)
         ERR("GLTF: First chunk is not JSON in file: %s", filename);
         goto error_cleanup;
     }
+
+    if (!gltf_parse_json(asset, (const char*)json_chunk->chunk_data, json_chunk->chunk_length)) {
+        WARN("GLTF: Failed to parse JSON chunk in file: %s", filename);
+        goto error_cleanup;
+    }
+
     bin_chunk = (GLTF_GLB_Chunk *)(file_data + offset);
     offset += sizeof(GLTF_GLB_Chunk) + bin_chunk->chunk_length;
-    if (bin_chunk->chunk_type != 0x004E4942) {
+    if (bin_chunk->chunk_type == 0x004E4942) {
+        asset->bin_size = bin_chunk->chunk_length;
+        asset->bin_data = bin_chunk->chunk_data;
+    }
+    else {
         // Binary chunk is optional, but it must be the second chunk if present
         bin_chunk = NULL;
     }
-
-    GLTF_File file;
-    gltf_parse_json(&file, (const char*)json_chunk->chunk_data, json_chunk->chunk_length);
 
     return true;
 
@@ -5150,3 +5381,788 @@ error_cleanup:
     return false;
 }
 
+static String gltf_json_to_string(JSON_Token* tok)
+{
+    if (tok->kind != JSON_TOK_STRING) {
+        return (String){0};
+    }
+    size_t len = tok->end - tok->start;
+    return string_from_buff(tok->start, len);
+}
+
+static bool gltf_json_parse_int(JSON_Token* tok, int32_t* out_val)
+{
+    if (tok->kind != JSON_TOK_INTEGER) {
+        return false;
+    }
+    return json_to_int(tok, out_val);
+}
+
+static bool gltf_json_parse_float(JSON_Token* tok, float* out_val)
+{
+    if (tok->kind != JSON_TOK_FLOAT && tok->kind != JSON_TOK_INTEGER) {
+        return false;
+    }
+    char buffer[64];
+    size_t len = tok->end - tok->start;
+    if (len >= sizeof(buffer)) {
+        return false;
+    }
+    memcpy(buffer, tok->start, len);
+    buffer[len] = '\0';
+    char* end = NULL;
+    float res = strtof(buffer, &end);
+    if (end != buffer + len) {
+    }
+    *out_val = res;
+    return true;
+}
+
+static bool gltf_json_parse_float_array_buff(
+    JSON_Token* tok,
+    float* out_arr, size_t max_count,
+    size_t* out_count,
+    GLTF_JSON_Data* json_data)
+{
+    if (tok->kind != JSON_TOK_ARRAY) {
+        return false;
+    }
+    size_t count = 0;
+    for (JSON_Token* child = json_get_first_child(tok, json_data->toks, json_data->tok_count);
+         child && count < max_count;
+         child = json_get_next(child, json_data->toks, json_data->tok_count))
+    {
+        if (count >= max_count) {
+            return false;
+        }
+        if (!gltf_json_parse_float(child, &out_arr[count++])) {
+            return false;
+        }
+    }
+    *out_count = count;
+    return true;
+}
+
+static bool gltf_json_parse_bool(JSON_Token* tok, bool* out_val)
+{
+    if (tok->kind == JSON_TOK_TRUE) {
+        *out_val = true;
+        return true;
+    }
+    else if (tok->kind == JSON_TOK_FALSE) {
+        *out_val = false;
+        return true;
+    }
+    return false;
+}
+
+static bool gltf_json_parse_int_array(JSON_Token* tok, int32_t** out_arr, size_t* out_count, GLTF_JSON_Data* json_data)
+{
+    if (tok->kind != JSON_TOK_ARRAY) {
+        return false;
+    }
+    int32_t* values = NULL;
+    if (tok->size > 0) {
+        values = (int32_t*)malloc(sizeof(int32_t) * tok->size);
+        int count = 0;
+        for (JSON_Token* child = json_get_first_child(tok, json_data->toks, json_data->tok_count);
+             child && count < tok->size;
+             child = json_get_next(child, json_data->toks, json_data->tok_count))
+        {
+            if (!gltf_json_parse_int(child, &values[count++])) {
+                free(values);
+                return false;
+            }
+        }
+    }
+    *out_arr = values;
+    *out_count = tok->size;
+    return true;
+}
+
+static bool gltf_json_parse_mat4(JSON_Token* tok, Mat4* out_matrix, GLTF_JSON_Data* json_data)
+{
+    ASSERT(tok);
+    ASSERT(out_matrix);
+    if (tok->kind != JSON_TOK_ARRAY || tok->size != 16) {
+        return false;
+    }
+    int count = 0;
+    for (JSON_Token* child_tok = json_get_first_child(tok, json_data->toks, json_data->tok_count);
+         child_tok && count < 16;
+         child_tok = json_get_next(child_tok, json_data->toks, json_data->tok_count))
+    {
+        if (!gltf_json_parse_float(child_tok, &out_matrix->c[count++])) {
+            return false;
+        }
+    }
+    return count == 16;
+}
+
+static bool gltf_json_parse_vec3(JSON_Token* tok, Vec3* out_vec, GLTF_JSON_Data* json_data)
+{
+    ASSERT(tok);
+    ASSERT(out_vec);
+    if (tok->kind != JSON_TOK_ARRAY || tok->size != 3) {
+        return false;
+    }
+    int count = 0;
+    for (JSON_Token* child_tok = json_get_first_child(tok, json_data->toks, json_data->tok_count);
+         child_tok && count < 3;
+         child_tok = json_get_next(child_tok, json_data->toks, json_data->tok_count))
+    {
+        if (!gltf_json_parse_float(child_tok, &out_vec->c[count++])) {
+            return false;
+        }
+    }
+    return count == 3;
+}
+
+static bool gltf_json_parse_quat(JSON_Token* tok, Quat* out_quat, GLTF_JSON_Data* json_data)
+{
+    ASSERT(tok);
+    ASSERT(out_quat);
+    if (tok->kind != JSON_TOK_ARRAY || tok->size != 4) {
+        return false;
+    }
+    int count = 0;
+    for (JSON_Token* child_tok = json_get_first_child(tok, json_data->toks, json_data->tok_count);
+         child_tok && count < 4;
+         child_tok = json_get_next(child_tok, json_data->toks, json_data->tok_count))
+    {
+        if (!gltf_json_parse_float(child_tok, &out_quat->c[count++])) {
+            return false;
+        }
+    }
+    return count == 4;
+}
+
+static bool gltf_json_parse_scenes      (GLTF_Asset* asset, JSON_Token* scenes_tok);
+static bool gltf_json_parse_scene       (GLTF_Asset* asset, GLTF_Scene* scene, JSON_Token* scenes_tok);
+static bool gltf_json_parse_nodes       (GLTF_Asset* asset, JSON_Token* nodes_tok);
+static bool gltf_json_parse_node        (GLTF_Asset* asset, GLTF_Node* node, JSON_Token* node_tok);
+static bool gltf_json_parse_meshes      (GLTF_Asset* asset, JSON_Token* meshes_tok);
+static bool gltf_json_parse_mesh        (GLTF_Asset* asset, GLTF_Mesh* mesh, JSON_Token* mesh_tok);
+static bool gltf_json_parse_primitive   (GLTF_Asset* asset, GLTF_Primitive* primitive, JSON_Token* primitives_tok);
+static bool gltf_json_parse_accessors   (GLTF_Asset* asset, JSON_Token* accessors_tok);
+static bool gltf_json_parse_accessor    (GLTF_Asset* asset, GLTF_Accessor* accessor, JSON_Token* accessor_tok);
+static bool gltf_json_parse_buffers     (GLTF_Asset* asset, JSON_Token* buffers_tok);
+static bool gltf_json_parse_buffer      (GLTF_Asset* asset, GLTF_Buffer* buffer, JSON_Token* buffer_tok);
+static bool gltf_json_parse_buffer_views(GLTF_Asset* asset, JSON_Token* buffer_views_tok);
+static bool gltf_json_parse_buffer_view (GLTF_Asset* asset, GLTF_Buffer_View* buffer_view, JSON_Token* buffer_view_tok);
+
+static bool gltf_parse_json(GLTF_Asset* asset, const char *json_data, size_t json_size)
+{
+    ASSERT(asset);
+    memset(asset, 0, sizeof(GLTF_Asset));
+
+    JSON_Parser parser = json_parser_init(json_data, json_size);
+    int json_tok_count = json_parse(&parser, NULL, 0);
+    if (json_tok_count < 0) {
+        WARN("GLTF: Failed to parse JSON: %d", json_tok_count);
+        goto error_cleanup;
+    }
+
+    asset->json.tok_count = json_tok_count;
+    asset->json.toks = (JSON_Token*)malloc(sizeof(JSON_Token) * json_tok_count);
+    int res = json_parse(&parser, asset->json.toks, asset->json.tok_count);
+    if (res <= 0) {
+        WARN("GLTF: Failed to parse JSON: %d", res);
+        goto error_cleanup;
+    }
+
+    if (asset->json.toks[0].kind != JSON_TOK_OBJECT) {
+        WARN("GLTF: Root element is not an object");
+        goto error_cleanup;
+    }
+
+    // Parse top level elements (the parser should ensure we have key-value pairs)
+    JSON_Token* key_tok = json_get_first_child(&asset->json.toks[0], asset->json.toks, asset->json.tok_count);
+    JSON_Token* val_tok = key_tok ? json_get_next(key_tok, asset->json.toks, asset->json.tok_count) : NULL;
+    for (;;) {
+        if (key_tok == NULL || val_tok == NULL) {
+            break;
+        }
+
+        String key = gltf_json_to_string(key_tok);
+        if (string_eql(key, string_from_lit("asset"))) {
+            // Asset metadata
+            if (val_tok->kind != JSON_TOK_OBJECT) {
+                WARN("GLTF: 'asset' value is not an object");
+                goto error_cleanup;
+            }
+            JSON_Token* child_key = json_get_first_child(val_tok, asset->json.toks, asset->json.tok_count);
+            JSON_Token* child_val = child_key ? json_get_next(child_key, asset->json.toks, asset->json.tok_count) : NULL;
+            for (;;) {
+                if (!child_key || !child_val) { break; }
+                String asset_key = gltf_json_to_string(child_key);
+                if (string_eql(asset_key, string_from_lit("version"))) {
+                    asset->version = gltf_json_to_string(child_val);
+                }
+                else if (string_eql(asset_key, string_from_lit("minVersion"))) {
+                    asset->min_version = gltf_json_to_string(child_val);
+                }
+
+                child_key = json_get_next(child_val, asset->json.toks, asset->json.tok_count);
+                child_val = child_key ? json_get_next(child_key, asset->json.toks, asset->json.tok_count) : NULL;
+            }
+        }
+        else if (string_eql(key, string_from_lit("scenes"))) {
+            gltf_json_parse_scenes(asset, val_tok);
+        }
+        else if (string_eql(key, string_from_lit("scene"))) {
+            if (!gltf_json_parse_int(val_tok, &asset->scene)) {
+                WARN("GLTF: Failed to parse 'scene' index");
+                goto error_cleanup;
+            }
+        }
+        else if (string_eql(key, string_from_lit("nodes"))) {
+            if (!gltf_json_parse_nodes(asset, val_tok)) {
+                WARN("GLTF: Failed to parse 'nodes'");
+                goto error_cleanup;
+            }
+        }
+        else if (string_eql(key, string_from_lit("meshes"))) {
+            if (!gltf_json_parse_meshes(asset, val_tok)) {
+                WARN("GLTF: Failed to parse 'meshes'");
+                goto error_cleanup;
+            }
+        }
+        else if (string_eql(key, string_from_lit("accessors"))) {
+            if (!gltf_json_parse_accessors(asset, val_tok)) {
+                WARN("GLTF: Failed to parse 'accessors'");
+                goto error_cleanup;
+            }
+        }
+        else if (string_eql(key, string_from_lit("buffers"))) {
+            if (!gltf_json_parse_buffers(asset, val_tok)) {
+                WARN("GLTF: Failed to parse 'buffers'");
+                goto error_cleanup;
+            }
+        }
+        else if (string_eql(key, string_from_lit("bufferViews"))) {
+            if (!gltf_json_parse_buffer_views(asset, val_tok)) {
+                WARN("GLTF: Failed to parse 'bufferViews'");
+                goto error_cleanup;
+            }
+        }
+        else {
+            WARN("GLTF: Unhandled top-level key: %.*s\n", (int)key.len, key.ptr);
+        }
+
+        key_tok = json_get_next(val_tok, asset->json.toks, asset->json.tok_count);
+        val_tok = key_tok ? json_get_next(key_tok, asset->json.toks, asset->json.tok_count) : NULL;
+    }
+
+    return true;
+
+error_cleanup:
+    free(asset->json.toks);
+    asset->json.toks      = NULL;
+    asset->json.tok_count = 0;
+    return false;
+}
+
+#define GLTF_JSON_PARSE_OBJECT_ARRAY(asset, array_tok, array_field, array_count_field, parse_func)                          \
+    ASSERT(asset && array_tok);                                                                                             \
+    ASSERT(asset->array_field == NULL);                                                                                     \
+    if (array_tok->kind != JSON_TOK_ARRAY) {                                                                                \
+        WARN("GLTF: '" #array_field "' is not an array");                                                                   \
+        return false;                                                                                                       \
+    }                                                                                                                       \
+    asset->array_count_field = array_tok->size;                                                                             \
+    asset->array_field      = (typeof(asset->array_field))malloc(sizeof(*(asset->array_field)) * asset->array_count_field); \
+    memset(asset->array_field, 0, sizeof(*(asset->array_field)) * asset->array_count_field);                                \
+    JSON_Token* val_tok = json_get_first_child(array_tok, asset->json.toks, asset->json.tok_count);                         \
+    int index = 0;                                                                                                          \
+    for (; val_tok; val_tok = json_get_next(val_tok, asset->json.toks, asset->json.tok_count)) {                            \
+        typeof(*(asset->array_field))* asset_item = &asset->array_field[index];                                             \
+        if (!parse_func(asset, asset_item, val_tok)) {                                                                      \
+            WARN("GLTF: Failed to parse " #array_field " %d", index);                                                       \
+            free(asset->array_field);                                                                                       \
+            asset->array_field      = NULL;                                                                                 \
+            asset->array_count_field = 0;                                                                                   \
+            return false;                                                                                                   \
+        }                                                                                                                   \
+    }                                                                                                                       \
+    return true
+
+static bool gltf_json_parse_scenes(GLTF_Asset* asset, JSON_Token* scenes_tok)
+{
+    GLTF_JSON_PARSE_OBJECT_ARRAY(asset, scenes_tok, scenes, scene_count, gltf_json_parse_scene);
+}
+
+static bool gltf_json_parse_scene(GLTF_Asset* asset, GLTF_Scene* scene, JSON_Token* scene_tok)
+{
+    ASSERT(asset);
+    ASSERT(scene);
+    ASSERT(scene_tok);
+
+    if (scene_tok->kind != JSON_TOK_OBJECT) {
+        WARN("GLTF: Scene is not an object");
+        return false;
+    }
+
+    memset(scene, 0, sizeof(GLTF_Scene));
+    bool success = true;
+
+    JSON_Token* key_tok = json_get_first_child(scene_tok, asset->json.toks, asset->json.tok_count);
+    JSON_Token* val_tok = key_tok ? json_get_next(key_tok, asset->json.toks, asset->json.tok_count) : NULL;
+    while (key_tok && val_tok) {
+        String key = gltf_json_to_string(key_tok);
+        if (string_eql(key, string_from_lit("nodes"))) {
+            if (!gltf_json_parse_int_array(val_tok, &scene->nodes, &scene->node_count, &asset->json)) {
+                WARN("GLTF: The specs required scene.nodes to be a non-empty, integer array of root nodes");
+                success = false;
+                break;
+            }
+        }
+        else if (string_eql(key, string_from_lit("name"))) {
+            scene->name = gltf_json_to_string(val_tok);
+        }
+        else {
+            WARN("GLTF: Unhandled scene key: %.*s\n", (int)key.len, key.ptr);
+            success = false;
+            break;
+        }
+
+        key_tok = json_get_next(val_tok, asset->json.toks, asset->json.tok_count);
+        val_tok = key_tok ? json_get_next(key_tok, asset->json.toks, asset->json.tok_count) : NULL;
+    }
+
+    if (!success) {
+        free(scene->nodes);
+        scene->nodes      = NULL;
+        scene->node_count = 0;
+    }
+
+    return success;
+}
+
+static bool gltf_json_parse_nodes(GLTF_Asset* asset, JSON_Token* nodes_tok)
+{
+    GLTF_JSON_PARSE_OBJECT_ARRAY(asset, nodes_tok, nodes, node_count, gltf_json_parse_node);
+}
+
+static bool gltf_json_parse_node(GLTF_Asset* asset, GLTF_Node* node, JSON_Token* node_tok)
+{
+    ASSERT(asset);
+    ASSERT(node);
+    ASSERT(node_tok);
+
+    if (node_tok->kind != JSON_TOK_OBJECT) {
+        WARN("GLTF: Node is not an object");
+        return false;
+    }
+
+    memset(node, 0, sizeof(GLTF_Node));
+
+    JSON_Token* key_tok = json_get_first_child(node_tok, asset->json.toks, asset->json.tok_count);
+    JSON_Token* val_tok = key_tok ? json_get_next(key_tok, asset->json.toks, asset->json.tok_count) : NULL;
+    while (key_tok && val_tok) {
+        String key = gltf_json_to_string(key_tok);
+        if (string_eql(key, string_from_lit("name"))) {
+            node->name = gltf_json_to_string(val_tok);
+        }
+        else if (string_eql(key, string_from_lit("children"))) {
+            if (!gltf_json_parse_int_array(val_tok, &node->children, &node->child_count, &asset->json)) {
+                WARN("GLTF: node.children must be an integer array");
+                return false;
+            }
+        }
+        else if (string_eql(key, string_from_lit("camera"))) {
+            if (!gltf_json_parse_int(val_tok, &node->camera)) {
+                WARN("GLTF: Failed to parse node.camera");
+                return false;
+            }
+            node->flags |= GLTF_NODE_FLAG_HAS_CAMERA;
+        }
+        else if (string_eql(key, string_from_lit("skin"))) {
+            if (!gltf_json_parse_int(val_tok, &node->skin)) {
+                WARN("GLTF: Failed to parse node.skin");
+                return false;
+            }
+            node->flags |= GLTF_NODE_FLAG_HAS_SKIN;
+        }
+        else if (string_eql(key, string_from_lit("mesh"))) {
+            if (!gltf_json_parse_int(val_tok, &node->mesh)) {
+                WARN("GLTF: Failed to parse node.mesh");
+                return false;
+            }
+            node->flags |= GLTF_NODE_FLAG_HAS_MESH;
+        }
+        else if (string_eql(key, string_from_lit("matrix"))) {
+            if (!gltf_json_parse_mat4(val_tok, &node->matrix, &asset->json)) {
+                WARN("GLTF: Failed to parse node.matrix");
+                return false;
+            }
+            if (node->flags & (GLTF_NODE_FLAG_HAS_TRANSLATION|GLTF_NODE_FLAG_HAS_ROTATION|GLTF_NODE_FLAG_HAS_SCALE)) {
+                WARN("GLTF: node.matrix is mutually exclusive with node.translation, node.rotation, and node.scale");
+                return false;
+            }
+            node->flags |= GLTF_NODE_FLAG_HAS_MATRIX;
+        }
+        else if (string_eql(key, string_from_lit("translation"))) {
+            if (!gltf_json_parse_vec3(val_tok, &node->translation, &asset->json)) {
+                WARN("GLTF: Failed to parse node.translation");
+                return false;
+            }
+            if (node->flags & GLTF_NODE_FLAG_HAS_MATRIX) {
+                WARN("GLTF: node.translation is mutually exclusive with node.matrix");
+                return false;
+            }
+            node->flags |= GLTF_NODE_FLAG_HAS_TRANSLATION;
+        }
+        else if (string_eql(key, string_from_lit("rotation"))) {
+            if (!gltf_json_parse_quat(val_tok, &node->rotation, &asset->json)) {
+                WARN("GLTF: Failed to parse node.rotation");
+                return false;
+            }
+            if (node->flags & GLTF_NODE_FLAG_HAS_MATRIX) {
+                WARN("GLTF: node.rotation is mutually exclusive with node.matrix");
+                return false;
+            }
+            node->flags |= GLTF_NODE_FLAG_HAS_ROTATION;
+        }
+        else if (string_eql(key, string_from_lit("scale"))) {
+            if (!gltf_json_parse_vec3(val_tok, &node->scale, &asset->json)) {
+                WARN("GLTF: Failed to parse node.scale");
+                return false;
+            }
+            if (node->flags & GLTF_NODE_FLAG_HAS_MATRIX) {
+                WARN("GLTF: node.scale is mutually exclusive with node.matrix");
+                return false;
+            }
+            node->flags |= GLTF_NODE_FLAG_HAS_SCALE;
+        }
+        else {
+            WARN("GLTF: Unhandled node key: %.*s\n", (int)key.len, key.ptr);
+        }
+
+        key_tok = json_get_next(val_tok, asset->json.toks, asset->json.tok_count);
+        val_tok = key_tok ? json_get_next(key_tok, asset->json.toks, asset->json.tok_count) : NULL;
+    }
+
+    return true;
+}
+
+static bool gltf_json_parse_meshes(GLTF_Asset* asset, JSON_Token* meshes_tok)
+{
+    GLTF_JSON_PARSE_OBJECT_ARRAY(asset, meshes_tok, meshes, mesh_count, gltf_json_parse_mesh);
+}
+
+static bool gltf_json_parse_mesh(GLTF_Asset* asset, GLTF_Mesh* mesh, JSON_Token* mesh_tok)
+{
+    ASSERT(asset);
+    ASSERT(mesh);
+    ASSERT(mesh_tok);
+
+    if (mesh_tok->kind != JSON_TOK_OBJECT) {
+        WARN("GLTF: Mesh is not an object");
+        return false;
+    }
+
+    memset(mesh, 0, sizeof(GLTF_Mesh));
+
+    JSON_Token* key_tok = json_get_first_child(mesh_tok, asset->json.toks, asset->json.tok_count);
+    JSON_Token* val_tok = key_tok ? json_get_next(key_tok, asset->json.toks, asset->json.tok_count) : NULL;
+    while (key_tok && val_tok) {
+        String key = gltf_json_to_string(key_tok);
+        if (string_eql(key, string_from_lit("name"))) {
+            mesh->name = gltf_json_to_string(val_tok);
+        }
+        else if (string_eql(key, string_from_lit("primitives"))) {
+            if (val_tok->kind != JSON_TOK_ARRAY) {
+                WARN("GLTF: mesh.primitives must be an array");
+                return false;
+            }
+
+            mesh->primitive_count = val_tok->size;
+            mesh->primitives      = (GLTF_Primitive*)malloc(sizeof(GLTF_Primitive) * mesh->primitive_count);
+            memset(mesh->primitives, 0, sizeof(GLTF_Primitive) * mesh->primitive_count);
+
+            int primitive_index = 0;
+            for (JSON_Token* prim_tok = json_get_first_child(val_tok, asset->json.toks, asset->json.tok_count);
+                 prim_tok;
+                 prim_tok = json_get_next(prim_tok, asset->json.toks, asset->json.tok_count))
+            {
+                GLTF_Primitive* prim = &mesh->primitives[primitive_index++];
+                memset(prim, 0, sizeof(GLTF_Primitive));
+                prim->mode = 4;
+                if (!gltf_json_parse_primitive(asset, prim, prim_tok)) {
+                    WARN("GLTF: Failed to parse mesh primitive");
+                    free(mesh->primitives);
+                    mesh->primitive_count = 0;
+                    mesh->primitives      = NULL;
+                    return false;
+                }
+            }
+        }
+        else {
+            WARN("GLTF: Unhandled mesh key: %.*s\n", (int)key.len, key.ptr);
+        }
+
+        key_tok = json_get_next(val_tok, asset->json.toks, asset->json.tok_count);
+        val_tok = key_tok ? json_get_next(key_tok, asset->json.toks, asset->json.tok_count) : NULL;
+    }
+
+    return true;
+}
+
+static bool gltf_json_parse_primitive(GLTF_Asset* asset, GLTF_Primitive* primitive, JSON_Token* primitives_tok)
+{
+    ASSERT(asset && primitive && primitives_tok);
+
+    if (primitives_tok->kind != JSON_TOK_OBJECT) {
+        WARN("GLTF: Primitive is not an object");
+        return false;
+    }
+
+    JSON_Token* key_tok = json_get_first_child(primitives_tok, asset->json.toks, asset->json.tok_count);
+    JSON_Token* val_tok = key_tok ? json_get_next(key_tok, asset->json.toks, asset->json.tok_count) : NULL;
+    while (key_tok && val_tok) {
+        String key = gltf_json_to_string(key_tok);
+        if (string_eql(key, string_from_lit("attributes"))) {
+            if (val_tok->kind != JSON_TOK_OBJECT) {
+                WARN("GLTF: primitive.attributes must be an object");
+                return false;
+            }
+
+            primitive->attribute_count = val_tok->size / 2;
+            primitive->attributes = (GLTF_Attribute*)malloc(sizeof(GLTF_Attribute) * primitive->attribute_count);
+            memset(primitive->attributes, 0, sizeof(GLTF_Attribute) * primitive->attribute_count);
+
+            int attr_index = 0;
+            JSON_Token* attr_key_tok = json_get_first_child(val_tok, asset->json.toks, asset->json.tok_count);
+            JSON_Token* attr_val_tok = attr_key_tok ? json_get_next(attr_key_tok, asset->json.toks, asset->json.tok_count) : NULL;
+            while (attr_key_tok && attr_val_tok) {
+                String attr_key = gltf_json_to_string(attr_key_tok);
+                GLTF_Attribute* attr = &primitive->attributes[attr_index++];
+                attr->name = attr_key;
+                if (!gltf_json_parse_int(attr_val_tok, &attr->accessor)) {
+                    WARN("GLTF: Failed to parse primitive attribute accessor");
+                    free(primitive->attributes);
+                    primitive->attributes      = NULL;
+                    primitive->attribute_count = 0;
+                    return false;
+                }
+
+                attr_key_tok = json_get_next(attr_val_tok, asset->json.toks, asset->json.tok_count);
+                attr_val_tok = attr_key_tok ? json_get_next(attr_key_tok, asset->json.toks, asset->json.tok_count) : NULL;
+            }
+        }
+        else if (string_eql(key, string_from_lit("indices"))) {
+            if (!gltf_json_parse_int(val_tok, &primitive->indices)) {
+                WARN("GLTF: Failed to parse primitive.indices");
+                return false;
+            }
+        }
+        else if (string_eql(key, string_from_lit("material"))) {
+            if (!gltf_json_parse_int(val_tok, &primitive->material)) {
+                WARN("GLTF: Failed to parse primitive.material");
+                return false;
+            }
+        }
+        else if (string_eql(key, string_from_lit("mode"))) {
+            if (!gltf_json_parse_int(val_tok, &primitive->mode)) {
+                WARN("GLTF: Failed to parse primitive.mode");
+                return false;
+            }
+        }
+        else {
+            WARN("GLTF: Unhandled primitive key: %.*s\n", (int)key.len, key.ptr);
+        }
+
+        key_tok = json_get_next(val_tok, asset->json.toks, asset->json.tok_count);
+        val_tok = key_tok ? json_get_next(key_tok, asset->json.toks, asset->json.tok_count) : NULL;
+    }
+
+    return true;
+}
+
+static bool gltf_json_parse_accessors(GLTF_Asset* asset, JSON_Token* accessors_tok)
+{
+    GLTF_JSON_PARSE_OBJECT_ARRAY(asset, accessors_tok, accessors, accessor_count, gltf_json_parse_accessor);
+}
+
+static bool gltf_json_parse_accessor(GLTF_Asset* asset, GLTF_Accessor* accessor, JSON_Token* accessor_tok)
+{
+    if (accessor_tok->kind != JSON_TOK_OBJECT) {
+        WARN("GLTF: Accessor is not an object");
+        return false;
+    }
+    JSON_Token* key_tok = json_get_first_child(accessor_tok, asset->json.toks, asset->json.tok_count);
+    JSON_Token* val_tok = key_tok ? json_get_next(key_tok, asset->json.toks, asset->json.tok_count) : NULL;
+    while (key_tok && val_tok) {
+        String key = gltf_json_to_string(key_tok);
+        if (string_eql(key, string_from_lit("name"))) {
+            accessor->name = gltf_json_to_string(val_tok);
+        }
+        else if (string_eql(key, string_from_lit("bufferView"))) {
+            if (!gltf_json_parse_int(val_tok, &accessor->buffer_view)) {
+                WARN("GLTF: Failed to parse accessor.bufferView");
+                return false;
+            }
+        }
+        else if (string_eql(key, string_from_lit("byteOffset"))) {
+            if (!gltf_json_parse_int(val_tok, (int32_t*)&accessor->byte_offset)) {
+                WARN("GLTF: Failed to parse accessor.byteOffset");
+                return false;
+            }
+        }
+        else if (string_eql(key, string_from_lit("componentType"))) {
+            if (!gltf_json_parse_int(val_tok, (int32_t*)&accessor->component_type)) {
+                WARN("GLTF: Failed to parse accessor.componentType");
+                return false;
+            }
+        }
+        else if (string_eql(key, string_from_lit("normalized"))) {
+            if (!gltf_json_parse_bool(val_tok, &accessor->normalized)) {
+                WARN("GLTF: Failed to parse accessor.normalized");
+                return false;
+            }
+        }
+        else if (string_eql(key, string_from_lit("count"))) {
+            if (!gltf_json_parse_int(val_tok, (int32_t*)&accessor->count)) {
+                WARN("GLTF: Failed to parse accessor.count");
+                return false;
+            }
+        }
+        else if (string_eql(key, string_from_lit("type"))) {
+            accessor->type = gltf_json_to_string(val_tok);
+        }
+        else if (string_eql(key, string_from_lit("min"))) {
+            if (!gltf_json_parse_float_array_buff(val_tok, accessor->min, 16, &accessor->min_count, &asset->json)) {
+                WARN("GLTF: Failed to parse accessor.min");
+                return false;
+            }
+        }
+        else if (string_eql(key, string_from_lit("max"))) {
+            if (!gltf_json_parse_float_array_buff(val_tok, accessor->max, 16, &accessor->max_count, &asset->json)) {
+                WARN("GLTF: Failed to parse accessor.max");
+                return false;
+            }
+        }
+        else {
+            WARN("GLTF: Unhandled accessor key: %.*s\n", (int)key.len, key.ptr);
+        }
+
+        key_tok = json_get_next(val_tok, asset->json.toks, asset->json.tok_count);
+        val_tok = key_tok ? json_get_next(key_tok, asset->json.toks, asset->json.tok_count) : NULL;
+    }
+
+    return true;
+}
+
+static bool gltf_json_parse_buffers(GLTF_Asset* asset, JSON_Token* buffers_tok)
+{
+    GLTF_JSON_PARSE_OBJECT_ARRAY(asset, buffers_tok, buffers, buffer_count, gltf_json_parse_buffer);
+}
+
+static bool gltf_json_parse_buffer(GLTF_Asset* asset, GLTF_Buffer* buffer, JSON_Token* buffer_tok)
+{
+    ASSERT(asset);
+    ASSERT(buffer);
+    ASSERT(buffer_tok);
+
+    if (buffer_tok->kind != JSON_TOK_OBJECT) {
+        WARN("GLTF: Buffer is not an object");
+        return false;
+    }
+
+    memset(buffer, 0, sizeof(GLTF_Buffer));
+
+    JSON_Token* key_tok = json_get_first_child(buffer_tok, asset->json.toks, asset->json.tok_count);
+    JSON_Token* val_tok = key_tok ? json_get_next(key_tok, asset->json.toks, asset->json.tok_count) : NULL;
+    while (key_tok && val_tok) {
+        String key = gltf_json_to_string(key_tok);
+        if (string_eql(key, string_from_lit("name"))) {
+            buffer->name = gltf_json_to_string(val_tok);
+        }
+        else if (string_eql(key, string_from_lit("uri"))) {
+            buffer->uri = gltf_json_to_string(val_tok);
+        }
+        else if (string_eql(key, string_from_lit("byteLength"))) {
+            if (!gltf_json_parse_int(val_tok, (int32_t*)&buffer->byte_length)) {
+                WARN("GLTF: Failed to parse buffer.byteLength");
+                return false;
+            }
+        }
+        else {
+            WARN("GLTF: Unhandled buffer key: %.*s\n", (int)key.len, key.ptr);
+        }
+
+        key_tok = json_get_next(val_tok, asset->json.toks, asset->json.tok_count);
+        val_tok = key_tok ? json_get_next(key_tok, asset->json.toks, asset->json.tok_count) : NULL;
+    }
+
+    return true;
+}
+
+static bool gltf_json_parse_buffer_views(GLTF_Asset* asset, JSON_Token* buffer_views_tok)
+{
+    GLTF_JSON_PARSE_OBJECT_ARRAY(asset, buffer_views_tok, buffer_views, buffer_view_count, gltf_json_parse_buffer_view);
+}
+
+static bool gltf_json_parse_buffer_view(GLTF_Asset* asset, GLTF_Buffer_View* buffer_view, JSON_Token* buffer_view_tok)
+{
+    ASSERT(asset);
+    ASSERT(buffer_view);
+    ASSERT(buffer_view_tok);
+
+    if (buffer_view_tok->kind != JSON_TOK_OBJECT) {
+        WARN("GLTF: BufferView is not an object");
+        return false;
+    }
+
+    memset(buffer_view, 0, sizeof(GLTF_Buffer_View));
+
+    JSON_Token* key_tok = json_get_first_child(buffer_view_tok, asset->json.toks, asset->json.tok_count);
+    JSON_Token* val_tok = key_tok ? json_get_next(key_tok, asset->json.toks, asset->json.tok_count) : NULL;
+    while (key_tok && val_tok) {
+        String key = gltf_json_to_string(key_tok);
+        if (string_eql(key, string_from_lit("name"))) {
+            buffer_view->name = gltf_json_to_string(val_tok);
+        }
+        else if (string_eql(key, string_from_lit("buffer"))) {
+            if (!gltf_json_parse_int(val_tok, &buffer_view->buffer)) {
+                WARN("GLTF: Failed to parse bufferView.buffer");
+                return false;
+            }
+        }
+        else if (string_eql(key, string_from_lit("byteOffset"))) {
+            if (!gltf_json_parse_int(val_tok, (int32_t*)&buffer_view->byte_offset)) {
+                WARN("GLTF: Failed to parse bufferView.byteOffset");
+                return false;
+            }
+        }
+        else if (string_eql(key, string_from_lit("byteLength"))) {
+            if (!gltf_json_parse_int(val_tok, (int32_t*)&buffer_view->byte_length)) {
+                WARN("GLTF: Failed to parse bufferView.byteLength");
+                return false;
+            }
+        }
+        else if (string_eql(key, string_from_lit("byteStride"))) {
+            if (!gltf_json_parse_int(val_tok, (int32_t*)&buffer_view->byte_stride)) {
+                WARN("GLTF: Failed to parse bufferView.byteStride");
+                return false;
+            }
+        }
+        else if (string_eql(key, string_from_lit("target"))) {
+            if (!gltf_json_parse_int(val_tok, (int32_t*)&buffer_view->target)) {
+                WARN("GLTF: Failed to parse bufferView.target");
+                return false;
+            }
+        }
+        else {
+            WARN("GLTF: Unhandled bufferView key: %.*s\n", (int)key.len, key.ptr);
+        }
+
+        key_tok = json_get_next(val_tok, asset->json.toks, asset->json.tok_count);
+        val_tok = key_tok ? json_get_next(key_tok, asset->json.toks, asset->json.tok_count) : NULL;
+    }
+
+    return true;
+}
+
+#undef GLTF_JSON_PARSE_OBJECT_ARRAY
