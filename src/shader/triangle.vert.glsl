@@ -5,9 +5,9 @@ layout (location = 0) out vec3 out_color;
 void main()
 {
 	const vec3 positions[3] = vec3[3](
-		vec3( 1.f,-1.f, 0.0f),
-		vec3(-1.f,-1.f, 0.0f),
-		vec3( 0.f, 1.f, 0.0f)
+		vec3( 1.f, -1.f, 1e-6f),
+		vec3(-1.f, -1.f, 1e-6f),
+		vec3( 0.f,  1.f, 1e-6f)
 	);
 
 	const vec3 colors[3] = vec3[3](

@@ -19,8 +19,8 @@
 #else
 #   define ENABLE_VALIDATION    true
 #endif
-#define WIN_WIDTH               1024
-#define WIN_HEIGHT              768
+#define WIN_WIDTH               1600
+#define WIN_HEIGHT              900
 
 #define APP_VERSION_MAJOR       0
 #define APP_VERSION_MINOR       1
@@ -220,6 +220,16 @@ typedef struct GPU_Buffer {
     VkDeviceSize    size;
 } GPU_Buffer;
 
+typedef struct GPU_Image {
+    VkImage         handle;
+    VkDeviceMemory  memory;
+    VkImageView     view;
+    VkFormat        format;
+    int32_t         width;
+    int32_t         height;
+    int32_t         depth;
+} GPU_Image;
+
 typedef struct Vertex {
     Vec3    position;
     Vec3    color;
@@ -269,6 +279,7 @@ struct State {
     VkPresentModeKHR            swapchain_present_mode;
     VkExtent2D                  swapchain_extent;
     VkSemaphore                 swapchain_image_present_semaphore[MAX_SWAPCHAIN_IMAGES];
+    GPU_Image                   depth_image;
     VkCommandPool               command_pool;
     Vk_Frame_Data               frames[MAX_FRAMES_IN_FLIGHT];
     VkDescriptorSetLayout       scene_descriptor_set_layout;
@@ -350,6 +361,9 @@ static GPU_Buffer   gpu_buffer_create(size_t size, GPU_Buffer_Usage_Flags usage,
 static void         gpu_buffer_destroy(GPU_Buffer *buffer);
 static void         *gpu_buffer_map(GPU_Buffer *buffer);
 static void         gpu_buffer_unmap(GPU_Buffer *buffer);
+
+static GPU_Image    gpu_image_create_2d(uint32_t width, uint32_t height, VkFormat format, VkImageUsageFlags usage);
+static void         gpu_image_destroy(GPU_Image *image);
 
 static bool         pipelines_init(void);
 static void         pipelines_shutdown(void);
@@ -614,7 +628,7 @@ int main(int argc, char **argv)
 
         state.proj_matrix = mat4_perspective(deg_to_rad(45.0f), (float)w / (float)h, 0.1f);
         state.view_matrix = mat4_look_at(
-            vec3(0.0f, -3.0f, 2.0f), // eye
+            vec3(0.0f, -3.0f, 6.0f), // eye
             vec3(0.0f,  1.0f, 0.0f), // center
             vec3(0.0f,  0.0f, 1.0f)  // up
         );
@@ -804,22 +818,22 @@ static Mat4 mat4_perspective(float fov_y_radians, float aspect, float z_near)
     };
 }
 
-static Mat4 mat4_look_at(Vec3 from, Vec3 to, Vec3 up)
+static Mat4 mat4_look_at(Vec3 eye, Vec3 center, Vec3 up)
 {
-    Vec3 f = vec3_normalize(vec3_sub(to, from));
-    Vec3 s = vec3_normalize(vec3_cross(f, up));
-    Vec3 u = vec3_cross(s, f);
+    Vec3 f = vec3_normalize(vec3_sub(eye, center));
+    Vec3 r = vec3_normalize(vec3_cross(up, f));
+    Vec3 u = vec3_cross(f, r);
     Vec3 t = vec3(
-        -vec3_dot(s, from),
-        -vec3_dot(u, from),
-         vec3_dot(f, from)
+        -vec3_dot(r, eye),
+        -vec3_dot(u, eye),
+        -vec3_dot(f, eye)
     );
 
     return (Mat4){
-        .i = vec4(s.x, u.x, -f.x, 0.0f),
-        .j = vec4(s.y, u.y, -f.y, 0.0f),
-        .k = vec4(s.z, u.z, -f.z, 0.0f),
-        .t = vec4(t.x, t.y,  t.z, 1.0f),
+        .i = vec4(r.x, u.x, f.x, 0.0f),
+        .j = vec4(r.y, u.y, f.y, 0.0f),
+        .k = vec4(r.z, u.z, f.z, 0.0f),
+        .t = vec4(t.x, t.y, t.z, 1.0f),
     };
 }
 
@@ -3563,6 +3577,8 @@ static VkPresentModeKHR vk_choose_present_mode(const VkPresentModeKHR* available
 
 static void vk_destroy_swapchain(void)
 {
+    gpu_image_destroy(&state.depth_image);
+
     if (state.swapchain != VK_NULL_HANDLE) {
         vkDestroySwapchainKHR(state.device, state.swapchain, state.alloc_cb);
         state.swapchain = VK_NULL_HANDLE;
@@ -3684,6 +3700,23 @@ static VkPipelineShaderStageCreateInfo vk_make_pipeline_shader_module_create_inf
     };
 }
 
+static VkImageViewCreateInfo vk_make_image_view_create_info(VkImage image, VkFormat format, VkImageAspectFlags aspect_mask)
+{
+    return (VkImageViewCreateInfo){
+        .sType            = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+        .image            = image,
+        .viewType         = VK_IMAGE_VIEW_TYPE_2D,
+        .format           = format,
+        .components       = {
+            .r = VK_COMPONENT_SWIZZLE_IDENTITY,
+            .g = VK_COMPONENT_SWIZZLE_IDENTITY,
+            .b = VK_COMPONENT_SWIZZLE_IDENTITY,
+            .a = VK_COMPONENT_SWIZZLE_IDENTITY,
+        },
+        .subresourceRange = vk_make_image_subresource_range_all(aspect_mask),
+    };
+}
+
 static VkRenderingAttachmentInfo vk_make_rendering_attachment_info(
     VkImageView image_view,
     VkClearValue* clear_value,
@@ -3699,6 +3732,26 @@ static VkRenderingAttachmentInfo vk_make_rendering_attachment_info(
     if (clear_value) {
         info.clearValue = *clear_value;
     }
+    return info;
+}
+
+static VkRenderingAttachmentInfo vk_make_rendering_depth_attachment_info(
+    VkImageView image_view,
+    float* depth_clear_value,
+    VkImageLayout image_layout)
+{
+    VkRenderingAttachmentInfo info = (VkRenderingAttachmentInfo){
+        .sType          = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+        .imageView      = image_view,
+        .imageLayout    = image_layout,
+        .loadOp         = depth_clear_value ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD,
+        .storeOp        = VK_ATTACHMENT_STORE_OP_STORE,
+        .clearValue    = {
+            .depthStencil = {
+                .depth = depth_clear_value ? *depth_clear_value : 0.0f,
+            },
+        },
+    };
     return info;
 }
 
@@ -3904,6 +3957,16 @@ static bool vk_create_swapchain(void)
 
         VK_CHECK_RET_FALSE(vkCreateImageView(state.device, &iv_ci, state.alloc_cb, &state.swapchain_image_views[i]));
         VK_CHECK_RET_FALSE(vkCreateSemaphore(state.device, &sem_ci, state.alloc_cb, &state.swapchain_image_present_semaphore[i]));
+    }
+
+    VkFormat depth_format = VK_FORMAT_D32_SFLOAT;
+    state.depth_image = gpu_image_create_2d(
+        state.swapchain_extent.width, state.swapchain_extent.height,
+        depth_format,
+        VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT);
+    if (!state.depth_image.handle) {
+        vk_destroy_swapchain();
+        return false;
     }
 
     return true;
@@ -4450,7 +4513,12 @@ static void vk_draw_geometry(void)
         state.swapchain_image_views[frame->image_index],
         NULL,
         VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
-    VkRenderingInfo rendering_info = vk_make_rendering_info(state.swapchain_extent, &color_attachment, 1, NULL);
+    float depth_clear_value = 0.0f;
+    VkRenderingAttachmentInfo depth_attachment = vk_make_rendering_depth_attachment_info(
+        state.depth_image.view,
+        &depth_clear_value,
+        VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
+    VkRenderingInfo rendering_info = vk_make_rendering_info(state.swapchain_extent, &color_attachment, 1, &depth_attachment);
     vkCmdBeginRendering(cmd, &rendering_info);
 
     VkViewport viewport = (VkViewport){
@@ -4708,6 +4776,19 @@ static void pipeline_builder_disable_depth_test(Pipeline_Builder *builder)
     builder->depth_stencil.maxDepthBounds       = 1.0f;
 }
 
+static void pipeline_builder_enable_depth_test(Pipeline_Builder *builder, VkCompareOp compare_op)
+{
+    builder->depth_stencil.depthTestEnable       = VK_TRUE;
+    builder->depth_stencil.depthWriteEnable      = VK_TRUE;
+    builder->depth_stencil.depthCompareOp        = compare_op;
+    builder->depth_stencil.depthBoundsTestEnable = VK_FALSE;
+    builder->depth_stencil.stencilTestEnable     = VK_FALSE;
+    builder->depth_stencil.front                 = (VkStencilOpState){0};
+    builder->depth_stencil.back                  = (VkStencilOpState){0};
+    builder->depth_stencil.minDepthBounds       = 0.0f;
+    builder->depth_stencil.maxDepthBounds       = 1.0f;
+}
+
 static void pipeline_destroy(VkDevice device, VkPipeline pipeline)
 {
     vkQueueWaitIdle(state.graphics_queue);
@@ -4873,6 +4954,100 @@ static void gpu_buffer_unmap(GPU_Buffer *buffer)
     vkUnmapMemory(state.device, buffer->memory);
 }
 
+static GPU_Image gpu_image_create_2d(uint32_t width, uint32_t height, VkFormat format, VkImageUsageFlags usage)
+{
+    VkImageCreateInfo image_ci = {
+        .sType         = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+        .imageType     = VK_IMAGE_TYPE_2D,
+        .format        = format,
+        .extent        = { width, height, 1 },
+        .mipLevels     = 1,
+        .arrayLayers   = 1,
+        .samples       = VK_SAMPLE_COUNT_1_BIT,
+        .tiling        = VK_IMAGE_TILING_OPTIMAL,
+        .usage         = usage,
+        .sharingMode   = VK_SHARING_MODE_EXCLUSIVE,
+        .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+    };
+
+    VkImage image;
+    VK_CHECK_RET(vkCreateImage(state.device, &image_ci, state.alloc_cb, &image), (GPU_Image){0});
+
+    VkMemoryRequirements mem_reqs;
+    vkGetImageMemoryRequirements(state.device, image, &mem_reqs);
+    uint32_t mem_type_index = vk_find_memory_type(
+        state.physical_device,
+        mem_reqs.memoryTypeBits,
+        VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    if (mem_type_index == UINT32_MAX) {
+        ERR("VULKAN: Failed to find suitable memory type for GPU image");
+        vkDestroyImage(state.device, image, state.alloc_cb);
+        return (GPU_Image){0};
+    }
+
+    VkMemoryAllocateInfo mem_ai = {
+        .sType           = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+        .allocationSize  = mem_reqs.size,
+        .memoryTypeIndex = mem_type_index,
+    };
+
+    VkDeviceMemory image_memory;
+    VK_CHECK_RET(vkAllocateMemory(state.device, &mem_ai, state.alloc_cb, &image_memory), (GPU_Image){0});
+    vkBindImageMemory(state.device, image, image_memory, 0);
+
+    VkImageAspectFlags aspect_mask = 0;
+    switch (format) {
+        case VK_FORMAT_D32_SFLOAT:
+        case VK_FORMAT_D16_UNORM:
+            aspect_mask = VK_IMAGE_ASPECT_DEPTH_BIT;
+            break;
+        case VK_FORMAT_D32_SFLOAT_S8_UINT:
+        case VK_FORMAT_D24_UNORM_S8_UINT:
+            aspect_mask = VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;
+            break;
+
+        default:
+            aspect_mask = VK_IMAGE_ASPECT_COLOR_BIT;
+            break;
+    }
+
+    VkImageViewCreateInfo image_view_ci = vk_make_image_view_create_info(image, format, aspect_mask);
+
+    VkImageView image_view;
+    if (vkCreateImageView(state.device, &image_view_ci, state.alloc_cb, &image_view) != VK_SUCCESS) {
+        ERR("VULKAN: Failed to create image view for GPU image");
+        vkFreeMemory(state.device, image_memory, state.alloc_cb);
+        vkDestroyImage(state.device, image, state.alloc_cb);
+        return (GPU_Image){0};
+    }
+
+    return (GPU_Image){
+        .handle  = image,
+        .memory = image_memory,
+        .view   = image_view,
+        .format = format,
+        .width  = width,
+        .height = height,
+        .depth  = 1,
+    };
+}
+
+static void gpu_image_destroy(GPU_Image *image)
+{
+    if (image->view) {
+        vkDestroyImageView(state.device, image->view, state.alloc_cb);
+        image->view = VK_NULL_HANDLE;
+    }
+    if (image->memory) {
+        vkFreeMemory(state.device, image->memory, state.alloc_cb);
+        image->memory = VK_NULL_HANDLE;
+    }
+    if (image->handle) {
+        vkDestroyImage(state.device, image->handle, state.alloc_cb);
+        image->handle = VK_NULL_HANDLE;
+    }
+}
+
 static bool pipelines_init(void)
 {
     Pipeline_Builder pipeline_builder;
@@ -4897,9 +5072,9 @@ static bool pipelines_init(void)
         pipeline_builder_set_cull_mode(&pipeline_builder, VK_CULL_MODE_NONE, VK_FRONT_FACE_COUNTER_CLOCKWISE);
         pipeline_builder_set_multisampline_none(&pipeline_builder);
         pipeline_builder_disable_blending(&pipeline_builder);
-        pipeline_builder_disable_depth_test(&pipeline_builder);
         pipeline_builder_set_color_attachment_format(&pipeline_builder, state.swapchain_image_format);
-        pipeline_builder_set_depth_format(&pipeline_builder, VK_FORMAT_UNDEFINED);
+        pipeline_builder_enable_depth_test(&pipeline_builder, VK_COMPARE_OP_GREATER);
+        pipeline_builder_set_depth_format(&pipeline_builder, state.depth_image.format);
 
         VkPipeline triangle_pipeline = pipeline_builder_build(&pipeline_builder, state.device);
         if (triangle_pipeline == VK_NULL_HANDLE) {
