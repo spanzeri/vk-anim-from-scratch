@@ -204,6 +204,7 @@ typedef enum GPU_Buffer_Usage {
     GPU_BUFFER_USAGE_INDEX_BUFFER     = 1 << 1,
     GPU_BUFFER_USAGE_UNIFORM_BUFFER   = 1 << 2,
     GPU_BUFFER_USAGE_TRANSFER_SRC     = 1 << 3,
+    GPU_BUFFER_USAGE_STORAGE_BUFFER   = 1 << 4,
 } GPU_Buffer_Usage;
 typedef int32_t GPU_Buffer_Usage_Flags;
 
@@ -235,6 +236,18 @@ typedef struct Vertex {
     Vec3    color;
 } Vertex;
 
+typedef struct Skinned_Vertex {
+    Vertex   base;
+    float    joint_weights[4];
+    uint16_t joint_indices[4];
+} Skinned_Vertex;
+
+typedef struct Skin {
+    Mat4        *inverse_bind_matrices;
+    Mat4        *joint_matrices;
+    size_t      joint_count;
+} Skin;
+
 typedef struct Mesh {
     GPU_Buffer  vertex_buffer;
     GPU_Buffer  index_buffer;
@@ -242,6 +255,11 @@ typedef struct Mesh {
     uint32_t    index_count;
     Mat4        model_matrix;
 } Mesh;
+
+typedef struct Skinned_Mesh_Push_Constant {
+    Mat4     model_matrix;
+    uint32_t joint_offset;
+} Skinned_Mesh_Push_Constant;
 
 typedef struct Scene_Info {
     Mat4    view_matrix;
@@ -283,14 +301,20 @@ struct State {
     VkCommandPool               command_pool;
     Vk_Frame_Data               frames[MAX_FRAMES_IN_FLIGHT];
     VkDescriptorSetLayout       scene_descriptor_set_layout;
+    VkDescriptorSetLayout       joints_descriptor_set_layout;
+    VkDescriptorSet             joints_descriptor_set;
     VkDescriptorPool            descriptor_pool;
     GPU_Buffer                  scene_info_buffer;
     GPU_Buffer                  mesh_staging_buffer;
-    size_t                      mesh_staging_buffer_size;
-    Mesh                        meshes[64];
+    GPU_Buffer                  joint_matrix_buffer;
+    Mesh                        meshes[32];
+    Mesh                        skinned_meshes[32];
+    Skin                        skins[32];
     size_t                      mesh_count;
+    size_t                      skinned_mesh_count;
     GPU_Pipeline                triangle_pipeline;
     GPU_Pipeline                mesh_pipeline;
+    GPU_Pipeline                skinned_mesh_pipeline;
     Mat4                        proj_matrix;
     Mat4                        view_matrix;
 } state;
@@ -368,7 +392,8 @@ static void         gpu_image_destroy(GPU_Image *image);
 static bool         pipelines_init(void);
 static void         pipelines_shutdown(void);
 
-static bool         create_gpu_mesh(const Vertex *vertices, size_t vertex_count,
+static bool         create_gpu_mesh(size_t vertex_size,
+                                    const Vertex *vertices, size_t vertex_count,
                                     const uint32_t *indices, size_t index_count,
                                     Mesh *out_mesh);
 static bool         init_quad_mesh(void);
@@ -416,9 +441,42 @@ typedef struct GLTF_Node {
     };
 } GLTF_Node;
 
-typedef struct GLTF_Scene       GLTF_Scene;
-typedef struct GLTF_Mesh        GLTF_Mesh;
-typedef struct GLTF_Primitive   GLTF_Primitive;
+typedef struct GLTF_Scene {
+    int         *nodes;
+    size_t      node_count;
+    String      name;
+} GLTF_Scene;
+
+typedef enum GLTF_Attribute_Semantic {
+    GLTF_ATTRIBUTE_SEMANTIC_INVALID = 0,
+    GLTF_ATTRIBUTE_SEMANTIC_POSITION,
+    GLTF_ATTRIBUTE_SEMANTIC_NORMAL,
+    GLTF_ATTRIBUTE_SEMANTIC_TANGENT,
+    GLTF_ATTRIBUTE_SEMANTIC_TEXCOORD,
+    GLTF_ATTRIBUTE_SEMANTIC_COLOR,
+    GLTF_ATTRIBUTE_SEMANTIC_JOINTS,
+    GLTF_ATTRIBUTE_SEMANTIC_WEIGHTS,
+} GLTF_Attribute_Semantic;
+
+typedef struct GLTF_Attribute {
+    GLTF_Attribute_Semantic semantic;
+    int32_t                 index;
+    int32_t                 accessor;
+} GLTF_Attribute;
+
+typedef struct GLTF_Primitive {
+    GLTF_Attribute  *attributes;
+    size_t          attribute_count;
+    int32_t         indices;
+    int32_t         material;
+    int32_t         mode;
+} GLTF_Primitive;
+
+typedef struct GLTF_Mesh {
+    String          name;
+    GLTF_Primitive  *primitives;
+    size_t          primitive_count;
+} GLTF_Mesh;
 
 typedef enum GLTF_Component_Type {
     GLTF_COMPONENT_TYPE_INVALID        = 0,
@@ -464,6 +522,21 @@ typedef struct GLTF_Buffer_View {
     uint32_t    target;
 } GLTF_Buffer_View;
 
+typedef enum GLTF_SKin_Flags {
+    GLTF_SKIN_FLAG_NONE                      = 0,
+    GLTF_SKIN_FLAG_HAS_INVERSE_BIND_MATRICES = 1 << 0,
+    GLTF_SKIN_FLAG_HAS_SKELETON              = 1 << 1,
+} GLTF_Skin_Flags;
+
+typedef struct GLTF_Skin {
+    String          name;
+    GLTF_Skin_Flags flags;
+    int32_t         inverse_bind_matrices;
+    int32_t         *joints;
+    size_t          joint_count;
+    int32_t         skeleton;
+} GLTF_Skin;
+
 typedef struct GLTF_Buffer {
     String      name;
     size_t      byte_length;
@@ -492,16 +565,12 @@ typedef struct GLTF_Asset {
     size_t              buffer_count;
     GLTF_Buffer_View    *buffer_views;
     size_t              buffer_view_count;
+    GLTF_Skin           *skins;
+    size_t              skin_count;
 
     size_t              bin_size;
     uint8_t             *bin_data;
 } GLTF_Asset;
-
-struct GLTF_Scene {
-    int         *nodes;
-    size_t      node_count;
-    String      name;
-};
 
 typedef enum GLTF_Node_Flags {
     GLTF_NODE_FLAG_NONE             = 0,
@@ -514,37 +583,6 @@ typedef enum GLTF_Node_Flags {
     GLTF_NODE_FLAG_HAS_ROTATION     = 1 << 6,
     GLTF_NODE_FLAG_HAS_SCALE        = 1 << 7,
 } GLTF_Node_Flags;
-
-struct GLTF_Mesh {
-    String          name;
-    GLTF_Primitive  *primitives;
-    size_t          primitive_count;
-};
-
-typedef enum GLTF_Attribute_Semantic {
-    GLTF_ATTRIBUTE_SEMANTIC_INVALID = 0,
-    GLTF_ATTRIBUTE_SEMANTIC_POSITION,
-    GLTF_ATTRIBUTE_SEMANTIC_NORMAL,
-    GLTF_ATTRIBUTE_SEMANTIC_TANGENT,
-    GLTF_ATTRIBUTE_SEMANTIC_TEXCOORD,
-    GLTF_ATTRIBUTE_SEMANTIC_COLOR,
-    GLTF_ATTRIBUTE_SEMANTIC_JOINTS,
-    GLTF_ATTRIBUTE_SEMANTIC_WEIGHTS,
-} GLTF_Attribute_Semantic;
-
-typedef struct GLTF_Attribute {
-    GLTF_Attribute_Semantic semantic;
-    int32_t                 index;
-    int32_t                 accessor;
-} GLTF_Attribute;
-
-struct GLTF_Primitive {
-    GLTF_Attribute  *attributes;
-    size_t          attribute_count;
-    int32_t         indices;
-    int32_t         material;
-    int32_t         mode;
-};
 
 static bool             gltf_load                       (GLTF_Asset* asset, const char *filename);
 static void             gltf_free                       (GLTF_Asset* asset);
@@ -586,7 +624,7 @@ int main(int argc, char **argv)
         exit(1);
     }
 
-    if (!init_quad_mesh()) {
+        if (!init_quad_mesh()) {
         ERR("mesh_init failed");
         exit(1);
     }
@@ -607,6 +645,10 @@ int main(int argc, char **argv)
             if ((e.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED && e.window.windowID == SDL_GetWindowID(state.window)) ||
                 (e.type == SDL_EVENT_QUIT))
             {
+                should_quit = true;
+            }
+
+            if (e.type == SDL_EVENT_KEY_DOWN && e.key.scancode == SDL_SCANCODE_ESCAPE) {
                 should_quit = true;
             }
         }
@@ -4295,6 +4337,40 @@ static bool vk_initialize(bool enable_validation)
     }
 
     {
+        // Skinned mesh set
+        VkDescriptorSetLayoutBinding skinned_mesh_layout_bindings[] = {
+            {
+                .binding            = 0,
+                .descriptorType     = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                .descriptorCount    = 1,
+                .stageFlags         = VK_SHADER_STAGE_VERTEX_BIT,
+                .pImmutableSamplers = NULL,
+            },
+        };
+
+        VkDescriptorSetLayoutCreateInfo descriptor_set_layout_ci = {
+            .sType        = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+            .bindingCount = COUNTOF(skinned_mesh_layout_bindings),
+            .pBindings    = skinned_mesh_layout_bindings,
+        };
+        VK_CHECK_RET_FALSE(vkCreateDescriptorSetLayout(
+            state.device,
+            &descriptor_set_layout_ci,
+            state.alloc_cb,
+            &state.joints_descriptor_set_layout));
+        VkDescriptorSetAllocateInfo ds_ai = {
+            .sType              = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+            .descriptorPool     = state.descriptor_pool,
+            .descriptorSetCount = 1,
+            .pSetLayouts        = &state.joints_descriptor_set_layout,
+        };
+        vkAllocateDescriptorSets(
+            state.device,
+            &ds_ai,
+            &state.joints_descriptor_set);
+    }
+
+    {
         // Scene data. We allocate it once here to avoid doing it multiple times later.
         VkDescriptorSetLayoutBinding scene_data_layout_bindings[] = {
             {
@@ -4317,13 +4393,14 @@ static bool vk_initialize(bool enable_validation)
             state.alloc_cb,
             &state.scene_descriptor_set_layout));
 
+        VkDescriptorSetAllocateInfo ds_ai = {
+            .sType              = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+            .descriptorPool     = state.descriptor_pool,
+            .descriptorSetCount = 1,
+            .pSetLayouts        = &state.scene_descriptor_set_layout,
+        };
+
         for (uint32_t i = 0; i < MAX_FRAMES_IN_FLIGHT; ++i) {
-            VkDescriptorSetAllocateInfo ds_ai = {
-                .sType              = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
-                .descriptorPool     = state.descriptor_pool,
-                .descriptorSetCount = 1,
-                .pSetLayouts        = &state.scene_descriptor_set_layout,
-            };
             VK_CHECK_RET_FALSE(vkAllocateDescriptorSets(
                 state.device,
                 &ds_ai,
@@ -4369,11 +4446,15 @@ static void vk_shutdown(void)
         vkDeviceWaitIdle(state.device);
     }
 
+    gpu_buffer_destroy(&state.joint_matrix_buffer);
     gpu_buffer_destroy(&state.mesh_staging_buffer);
     gpu_buffer_destroy(&state.scene_info_buffer);
 
     if (state.scene_descriptor_set_layout)
         vkDestroyDescriptorSetLayout(state.device, state.scene_descriptor_set_layout, state.alloc_cb);
+
+    if (state.joints_descriptor_set_layout)
+        vkDestroyDescriptorSetLayout(state.device, state.joints_descriptor_set_layout, state.alloc_cb);
 
     if (state.descriptor_pool)
         vkDestroyDescriptorPool(state.device, state.descriptor_pool, state.alloc_cb);
@@ -4469,7 +4550,7 @@ static void vk_end_frame(void)
     vk_transition_image(
         frame->command_buffer,
         state.swapchain_images[frame->image_index],
-        VK_IMAGE_LAYOUT_GENERAL,
+        VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
         VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
 
     VK_CHECK(vkEndCommandBuffer(frame->command_buffer));
@@ -4503,11 +4584,87 @@ static void vk_end_frame(void)
     }
 }
 
+#define MAX_JOINTS_PER_FRAME 256
+
+static int update_joints_buffer(void)
+{
+    // @TODO: This would be incorrect if the number of bones changes dynamically.
+    // We need to keep track of the maximum number of bones over all the in-flight
+    // frames.
+    size_t total_bone_count = 0;
+    for (size_t i = 0; i < state.skinned_mesh_count; ++i) {
+        total_bone_count += state.skins[i].joint_count;
+    }
+    ASSERT(total_bone_count <= MAX_JOINTS_PER_FRAME);
+
+    size_t buffer_size = sizeof(Mat4) * MAX_JOINTS_PER_FRAME * MAX_FRAMES_IN_FLIGHT;
+    if (state.joint_matrix_buffer.size < buffer_size) {
+        if (state.joint_matrix_buffer.buffer) {
+            gpu_buffer_destroy(&state.joint_matrix_buffer);
+        }
+        state.joint_matrix_buffer = gpu_buffer_create(
+            buffer_size,
+            GPU_BUFFER_USAGE_STORAGE_BUFFER,
+            GPU_BUFFER_MEMORY_USAGE_CPU_TO_GPU);
+
+        // Update skinned mesh descriptor set
+        VkDescriptorBufferInfo buffer_info = {
+            .buffer = state.joint_matrix_buffer.buffer,
+            .offset = 0,
+            .range  = state.joint_matrix_buffer.size,
+        };
+        VkWriteDescriptorSet write_ds[] = {
+            {
+                .sType           = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                .dstSet          = state.joints_descriptor_set,
+                .dstBinding      = 0,
+                .dstArrayElement = 0,
+                .descriptorCount = 1,
+                .descriptorType  = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                .pBufferInfo     = &buffer_info,
+            },
+        };
+        vkUpdateDescriptorSets(state.device, COUNTOF(write_ds), write_ds, 0, NULL);
+    }
+
+    int frame_index = (state.frame_count - 1) % MAX_FRAMES_IN_FLIGHT;
+
+    Mat4 *joint_matrices = (Mat4 *)gpu_buffer_map(&state.joint_matrix_buffer) + frame_index * MAX_JOINTS_PER_FRAME;
+    size_t joint_offset = 0;
+    for (size_t i = 0; i < state.skinned_mesh_count; ++i) {
+        Skin *skin = &state.skins[i];
+        for (size_t j = 0; j < skin->joint_count; ++j) {
+            Mat4 inverse_bind_matrix = skin->inverse_bind_matrices[j];
+            Mat4 joint_matrix = skin->joint_matrices[j];
+            (void)(inverse_bind_matrix);
+            Mat4 final_matrix = mat4_mul_mat4(&joint_matrix, &inverse_bind_matrix);
+            joint_matrices[joint_offset + j] = final_matrix;
+            // fprintf(
+            //     stderr,
+            //     "> | % .3f % .3f % .3f % .3f |\n"
+            //     "> | % .3f % .3f % .3f % .3f |\n"
+            //     "> | % .3f % .3f % .3f % .3f |\n"
+            //     "> | % .3f % .3f % .3f % .3f |\n\n",
+            //     final_matrix.i.x, final_matrix.j.x, final_matrix.k.x, final_matrix.t.x,
+            //     final_matrix.i.y, final_matrix.j.y, final_matrix.k.y, final_matrix.t.y,
+            //     final_matrix.i.z, final_matrix.j.z, final_matrix.k.z, final_matrix.t.z,
+            //     final_matrix.i.w, final_matrix.j.w, final_matrix.k.w, final_matrix.t.w);
+        }
+        joint_offset += skin->joint_count;
+    }
+    gpu_buffer_unmap(&state.joint_matrix_buffer);
+
+    return 0;
+}
+
 static void vk_draw_geometry(void)
 {
     uint64_t frame_index = (state.frame_count - 1) % MAX_FRAMES_IN_FLIGHT;
     Vk_Frame_Data *frame = &state.frames[frame_index];
     VkCommandBuffer cmd = frame->command_buffer;
+
+    vk_transition_image(cmd, state.swapchain_images[frame->image_index], VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+    vk_transition_image(cmd, state.depth_image.handle, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
 
     VkRenderingAttachmentInfo color_attachment = vk_make_rendering_attachment_info(
         state.swapchain_image_views[frame->image_index],
@@ -4565,6 +4722,36 @@ static void vk_draw_geometry(void)
             cmd, state.mesh_pipeline.layout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(Mat4), &state.meshes[mi].model_matrix);
 
         vkCmdDrawIndexed(cmd, state.meshes[mi].index_count, 1, 0, 0, 0);
+    }
+
+    uint32_t joint_offset = (uint32_t)update_joints_buffer();
+
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, state.skinned_mesh_pipeline.handle);
+    VkDescriptorSet sets_to_bind[] = { frame->scene_descriptor_set, state.joints_descriptor_set };
+
+    vkCmdBindDescriptorSets(
+        cmd,
+        VK_PIPELINE_BIND_POINT_GRAPHICS,
+        state.skinned_mesh_pipeline.layout,
+        0, COUNTOF(sets_to_bind), sets_to_bind,
+        0, NULL);
+
+    for (size_t mi = 0; mi < state.skinned_mesh_count; ++mi) {
+        VkBuffer vertex_buffers[] = { state.skinned_meshes[mi].vertex_buffer.buffer };
+        VkDeviceSize offsets[] = { 0 };
+        vkCmdBindVertexBuffers(cmd, 0, 1, vertex_buffers, offsets);
+        vkCmdBindIndexBuffer(cmd, state.skinned_meshes[mi].index_buffer.buffer, 0, VK_INDEX_TYPE_UINT32);
+
+        Skinned_Mesh_Push_Constant skinned_push_constant;
+
+        skinned_push_constant.model_matrix = state.skinned_meshes[mi].model_matrix;
+        skinned_push_constant.joint_offset = joint_offset;
+        joint_offset += state.skins[mi].joint_count;
+
+        vkCmdPushConstants(
+            cmd, state.skinned_mesh_pipeline.layout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(skinned_push_constant), &skinned_push_constant);
+
+        vkCmdDrawIndexed(cmd, state.skinned_meshes[mi].index_count, 1, 0, 0, 0);
     }
 
     vkCmdEndRendering(cmd);
@@ -4697,6 +4884,12 @@ static void pipeline_builder_set_graphics_shader_stages(
 static void pipeline_builder_set_layout(Pipeline_Builder *builder, VkPipelineLayout layout)
 {
     builder->layout = layout;
+}
+
+static void pipeline_builder_reset_vertex_input(Pipeline_Builder *builder)
+{
+    builder->vertex_binding_count   = 0;
+    builder->vertex_attribute_count = 0;
 }
 
 static void pipeline_builder_add_vertex_input(
@@ -4855,13 +5048,15 @@ static GPU_Buffer gpu_buffer_create(size_t size, GPU_Buffer_Usage_Flags usage, G
 
     if (memory_usage == GPU_BUFFER_MEMORY_USAGE_GPU_ONLY) {
         usage_flags = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
-    } else {
-        usage_flags = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+    }
+    else if ((usage & (GPU_BUFFER_USAGE_UNIFORM_BUFFER | GPU_BUFFER_USAGE_STORAGE_BUFFER)) == 0) {
+        usage_flags |= VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
     }
 
     if (usage & GPU_BUFFER_USAGE_VERTEX_BUFFER)  { usage_flags |= VK_BUFFER_USAGE_VERTEX_BUFFER_BIT;  }
     if (usage & GPU_BUFFER_USAGE_INDEX_BUFFER)   { usage_flags |= VK_BUFFER_USAGE_INDEX_BUFFER_BIT;   }
     if (usage & GPU_BUFFER_USAGE_UNIFORM_BUFFER) { usage_flags |= VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT; }
+    if (usage & GPU_BUFFER_USAGE_STORAGE_BUFFER) { usage_flags |= VK_BUFFER_USAGE_STORAGE_BUFFER_BIT; }
 
     switch (memory_usage) {
         case GPU_BUFFER_MEMORY_USAGE_GPU_ONLY:
@@ -5147,6 +5342,82 @@ static bool pipelines_init(void)
         state.mesh_pipeline.layout = mesh_pipeline_layout;
     }
 
+    {
+        // Skinned mesh pipeline
+        VkShaderModule vert_shader_module = shader_module_create(state.device, "skinned-mesh.vert");
+        VkShaderModule frag_shader_module = shader_module_create(state.device, "mesh.frag");
+        ASSERT(vert_shader_module);
+        ASSERT(frag_shader_module);
+
+        VkPushConstantRange push_constant_range = {
+            .stageFlags = VK_SHADER_STAGE_VERTEX_BIT,
+            .offset     = 0,
+            .size       = sizeof(Skinned_Mesh_Push_Constant),
+        };
+
+        VkDescriptorSetLayout scene_descriptor_set_layouts[] = {
+            state.scene_descriptor_set_layout,
+            state.joints_descriptor_set_layout,
+        };
+
+        VkPipelineLayoutCreateInfo pipeline_layout_ci = vk_make_pipeline_layout_create_info(
+            scene_descriptor_set_layouts, COUNTOF(scene_descriptor_set_layouts),
+            &push_constant_range, 1);
+
+        VkPipelineLayout mesh_pipeline_layout;
+        VK_CHECK_RET_FALSE(
+            vkCreatePipelineLayout(state.device, &pipeline_layout_ci, state.alloc_cb, &mesh_pipeline_layout));
+
+        pipeline_builder_set_layout(&pipeline_builder, mesh_pipeline_layout);
+        pipeline_builder_set_graphics_shader_stages(&pipeline_builder, vert_shader_module, frag_shader_module);
+        pipeline_builder_set_cull_mode(&pipeline_builder, VK_CULL_MODE_BACK_BIT, VK_FRONT_FACE_COUNTER_CLOCKWISE);
+        pipeline_builder_reset_vertex_input(&pipeline_builder);
+        pipeline_builder_add_vertex_input(
+            &pipeline_builder,
+            (VkVertexInputBindingDescription){
+                .binding   = 0,
+                .stride    = sizeof(Skinned_Vertex),
+                .inputRate = VK_VERTEX_INPUT_RATE_VERTEX,
+            },
+            (VkVertexInputAttributeDescription[]){
+                {
+                    .location = 0,
+                    .binding  = 0,
+                    .format   = VK_FORMAT_R32G32B32_SFLOAT,
+                    .offset   = offsetof(Skinned_Vertex, base.position),
+                },
+                {
+                    .location = 1,
+                    .binding  = 0,
+                    .format   = VK_FORMAT_R32G32B32_SFLOAT,
+                    .offset   = offsetof(Skinned_Vertex, base.color),
+                },
+                {
+                    .location = 2,
+                    .binding  = 0,
+                    .format   = VK_FORMAT_R16G16B16A16_UINT,
+                    .offset   = offsetof(Skinned_Vertex, joint_indices),
+                },
+                {
+                    .location = 3,
+                    .binding  = 0,
+                    .format   = VK_FORMAT_R32G32B32A32_SFLOAT,
+                    .offset   = offsetof(Skinned_Vertex, joint_weights),
+                },
+            },
+            4);
+
+        VkPipeline mesh_pipeline = pipeline_builder_build(&pipeline_builder, state.device);
+        if (mesh_pipeline == VK_NULL_HANDLE) {
+            return false;
+        }
+
+        shader_module_destroy(state.device, frag_shader_module);
+        shader_module_destroy(state.device, vert_shader_module);
+
+        state.skinned_mesh_pipeline.handle = mesh_pipeline;
+        state.skinned_mesh_pipeline.layout = mesh_pipeline_layout;
+    }
     return true;
 }
 
@@ -5158,27 +5429,28 @@ static void pipelines_shutdown(void)
     vkDestroyPipelineLayout(state.device, state.triangle_pipeline.layout, state.alloc_cb);
     vkDestroyPipeline(state.device, state.mesh_pipeline.handle, state.alloc_cb);
     vkDestroyPipelineLayout(state.device, state.mesh_pipeline.layout, state.alloc_cb);
+    vkDestroyPipeline(state.device, state.skinned_mesh_pipeline.handle, state.alloc_cb);
+    vkDestroyPipelineLayout(state.device, state.skinned_mesh_pipeline.layout, state.alloc_cb);
 }
 
-static bool create_gpu_mesh(
-    const Vertex* vertices, size_t vertex_count,
-    const uint32_t* indices, size_t index_count,
-    Mesh* out_mesh)
+static bool create_gpu_mesh(size_t vertex_size,
+                            const Vertex* vertices, size_t vertex_count,
+                            const uint32_t* indices, size_t index_count,
+                            Mesh* out_mesh)
 {
     if (vertex_count == 0 || index_count == 0) {
         ERR("create_gpu_mesh: No vertex or index data provided");
         return false;
     }
 
-    size_t staging_size = (sizeof(Vertex) * vertex_count) + (sizeof(uint32_t) * index_count);
-    if (staging_size > state.mesh_staging_buffer_size) {
+    size_t staging_size = (vertex_size * vertex_count) + (sizeof(uint32_t) * index_count);
+    if (staging_size > state.mesh_staging_buffer.size) {
         gpu_buffer_destroy(&state.mesh_staging_buffer);
         state.mesh_staging_buffer = gpu_buffer_create(staging_size, 0, GPU_BUFFER_MEMORY_USAGE_CPU_TO_GPU);
-        state.mesh_staging_buffer_size = staging_size;
     }
 
     GPU_Buffer vertex_buffer = gpu_buffer_create(
-        sizeof(Vertex) * vertex_count,
+        vertex_size * vertex_count,
         GPU_BUFFER_USAGE_VERTEX_BUFFER,
         GPU_BUFFER_MEMORY_USAGE_GPU_ONLY);
     GPU_Buffer index_buffer = gpu_buffer_create(
@@ -5193,8 +5465,8 @@ static bool create_gpu_mesh(
     }
 
     uint8_t *staging_data = (uint8_t *)gpu_buffer_map(&state.mesh_staging_buffer);
-    memcpy(staging_data, vertices, sizeof(Vertex) * vertex_count);
-    memcpy(staging_data + (sizeof(Vertex) * vertex_count), indices, sizeof(uint32_t) * index_count);
+    memcpy(staging_data, vertices, vertex_size * vertex_count);
+    memcpy(staging_data + (vertex_size * vertex_count), indices, sizeof(uint32_t) * index_count);
     gpu_buffer_unmap(&state.mesh_staging_buffer);
 
     // Copy from staging buffer to GPU buffers
@@ -5207,10 +5479,10 @@ static bool create_gpu_mesh(
         VkBufferCopy copy_vertex_region = {
             .srcOffset = 0,
             .dstOffset = 0,
-            .size      = sizeof(Vertex) * vertex_count,
+            .size      = vertex_size * vertex_count,
         };
         VkBufferCopy copy_index_region = {
-            .srcOffset = sizeof(Vertex) * vertex_count,
+            .srcOffset = copy_vertex_region.size,
             .dstOffset = 0,
             .size      = sizeof(uint32_t) * index_count,
         };
@@ -5249,7 +5521,7 @@ static bool init_quad_mesh(void)
     };
 
     Mesh* mesh = &state.meshes[state.mesh_count];
-    if (!create_gpu_mesh(vertices, COUNTOF(vertices), indices, COUNTOF(indices), mesh)) {
+    if (!create_gpu_mesh(sizeof(Vertex), vertices, COUNTOF(vertices), indices, COUNTOF(indices), mesh)) {
         return false;
     }
     mesh->model_matrix = mat4_identity();
@@ -5257,18 +5529,88 @@ static bool init_quad_mesh(void)
     return true;
 }
 
-static bool create_mesh_from_gltf(const GLTF_Asset* asset, size_t mesh_index, const Mat4* transform)
+static bool create_mesh_vertices(size_t vertex_count, Vertex** out_vertices, float* positions, float* colors)
+{
+    Vertex* vertices = malloc(sizeof(Vertex) * vertex_count);
+    if (!vertices) {
+        ERR("create_mesh_vertices: Failed to allocate vertex data");
+        return false;
+    }
+
+    for (size_t v = 0; v < vertex_count; ++v) {
+        vertices[v].position = vec3(
+            positions[v * 3 + 0],
+            positions[v * 3 + 1],
+            positions[v * 3 + 2]);
+        if (colors) {
+            vertices[v].color = vec3(
+                colors[v * 4 + 0],
+                colors[v * 4 + 1],
+                colors[v * 4 + 2]);
+        } else {
+            vertices[v].color = vec3(1.0f, 1.0f, 1.0f);
+        }
+    }
+    *out_vertices = vertices;
+    return true;
+}
+
+static bool create_mesh_skinned_vertices(size_t vertex_count,
+                                         void** out_vertices,
+                                         float* positions, float* colors, float* weights, uint16_t* joints)
+{
+    Skinned_Vertex* vertices = malloc(sizeof(Skinned_Vertex) * vertex_count);
+    if (!vertices) {
+        ERR("create_mesh_skinned_vertices: Failed to allocate vertex data");
+        return false;
+    }
+
+    for (size_t v = 0; v < vertex_count; ++v) {
+        vertices[v].base.position = vec3(
+            positions[v * 3 + 0],
+            positions[v * 3 + 1],
+            positions[v * 3 + 2]);
+        if (colors) {
+            // vertices[v].base.color = vec3(
+            //     colors[v * 4 + 0],
+            //     colors[v * 4 + 1],
+            //     colors[v * 4 + 2]);
+            vertices[v].base.color = vec3(1.0f, 1.0f, 1.0f);
+        } else {
+            vertices[v].base.color = vec3(1.0f, 1.0f, 1.0f);
+        }
+        // For skinned vertices, we could store weights in color for visualization
+        if (weights) {
+            vertices[v].joint_weights[0] = weights[v * 4 + 0];
+            vertices[v].joint_weights[1] = weights[v * 4 + 1];
+            vertices[v].joint_weights[2] = weights[v * 4 + 2];
+            vertices[v].joint_weights[3] = weights[v * 4 + 3];
+        }
+        if (joints) {
+            vertices[v].joint_indices[0] = joints[v * 4 + 0];
+            vertices[v].joint_indices[1] = joints[v * 4 + 1];
+            vertices[v].joint_indices[2] = joints[v * 4 + 2];
+            vertices[v].joint_indices[3] = joints[v * 4 + 3];
+        }
+    }
+    *out_vertices = vertices;
+    return true;
+}
+
+static bool create_mesh_from_gltf(const GLTF_Asset* asset, size_t mesh_index, const Mat4* transform, bool skinned)
 {
     GLTF_Mesh* gltf_mesh = &asset->meshes[mesh_index];
 
     float* temp_floats       = NULL;
     float* temp_positions    = NULL;
     float* temp_colors       = NULL;
-    Vertex* temp_vertices    = NULL;
+    float* temp_weights      = NULL;
     size_t temp_vertex_count = 0;
     uint8_t* temp_index_data = NULL;
     size_t temp_index_size   = 0;
     uint32_t* temp_indices   = NULL;
+    uint16_t* temp_joints    = NULL;
+    size_t temp_joints_size  = 0;
 
     for (size_t prim_index = 0; prim_index < gltf_mesh->primitive_count; ++prim_index) {
         GLTF_Primitive* prim = &gltf_mesh->primitives[prim_index];
@@ -5279,11 +5621,12 @@ static bool create_mesh_from_gltf(const GLTF_Asset* asset, size_t mesh_index, co
         }
         size_t vertex_count = position_accessor->count;
         if (vertex_count > temp_vertex_count) {
-            temp_floats = realloc(temp_floats, vertex_count * ((3 * sizeof(float)) + (4 * sizeof(float))));
-            temp_vertices = realloc(temp_vertices, vertex_count * sizeof(Vertex));
+            size_t float_count = (3 + 4 + 4) * vertex_count; // pos(3) + color(4) + weights(4)
+            temp_floats = realloc(temp_floats, float_count * sizeof(float));
             temp_vertex_count = vertex_count;
-            temp_positions = temp_floats;
-            temp_colors    = temp_floats + (vertex_count * 3);
+            temp_positions    = temp_floats;
+            temp_colors       = temp_positions + (vertex_count * 3);
+            temp_weights      = temp_colors + (vertex_count * 4);
         }
 
         if (!gltf_read_accessor_floats(asset, position_accessor, temp_positions, vertex_count * 3)) {
@@ -5310,19 +5653,62 @@ static bool create_mesh_from_gltf(const GLTF_Asset* asset, size_t mesh_index, co
             }
         }
 
-        // Convert to vertex format
-        for (size_t v = 0; v < vertex_count; ++v) {
-            temp_vertices[v].position = vec3(
-                temp_positions[v * 3 + 0],
-                temp_positions[v * 3 + 1],
-                temp_positions[v * 3 + 2]);
-            if (color_accessor && color_component_count >= 3) {
-                temp_vertices[v].color = vec3(
-                    temp_colors[v * color_component_count + 0],
-                    temp_colors[v * color_component_count + 1],
-                    temp_colors[v * color_component_count + 2]);
-            } else {
-                temp_vertices[v].color = vec3(1.0f, 1.0f, 1.0f);
+        GLTF_Accessor* weights_accessor = gltf_find_accessor(asset, prim, GLTF_ATTRIBUTE_SEMANTIC_WEIGHTS, 0);
+        if (skinned && !weights_accessor) {
+            ERR("Skinned mesh primitive is missing WEIGHTS attribute");
+            continue;
+        }
+        if (weights_accessor) {
+            if (weights_accessor->component_type != GLTF_COMPONENT_TYPE_FLOAT) {
+                WARN("We currently only support float weights in glTF files");
+            }
+            else if (weights_accessor->count != vertex_count) {
+                WARN("Weights accessor count does not match position accessor count");
+            }
+            else {
+                if (!gltf_read_accessor_floats(asset, weights_accessor, temp_weights, vertex_count * 4))
+                {
+                    ERR("Failed to read WEIGHTS accessor data");
+                    continue;
+                }
+            }
+        }
+
+        GLTF_Accessor* joints_accessor = gltf_find_accessor(asset, prim, GLTF_ATTRIBUTE_SEMANTIC_JOINTS, 0);
+        if (skinned && !joints_accessor) {
+            ERR("Skinned mesh primitive is missing JOINTS attribute");
+            continue;
+        }
+        if (joints_accessor) {
+            if (joints_accessor->count > temp_joints_size) {
+                temp_joints = realloc(temp_joints, joints_accessor->count * sizeof(uint16_t) * 4);
+                temp_joints_size = joints_accessor->count;
+            }
+
+            if (!gltf_read_accessor_raw(asset, joints_accessor, temp_joints, joints_accessor->count * sizeof(uint16_t) * 4)) {
+                ERR("Failed to read JOINTS accessor data");
+                continue;
+            }
+        }
+
+        if (skinned && !weights_accessor) {
+            ERR("Skinned mesh primitive is missing WEIGHTS attribute");
+            continue;
+        }
+
+        size_t vertex_size = skinned ? sizeof(Skinned_Vertex) : sizeof(Vertex);
+        void* vertex_data = NULL;
+        if (skinned) {
+            if (!create_mesh_skinned_vertices(
+                    vertex_count, &vertex_data, temp_positions, temp_colors, temp_weights, temp_joints))
+            {
+                ERR("Failed to create skinned vertex data");
+                continue;
+            }
+        } else {
+            if (!create_mesh_vertices(vertex_count, (Vertex**)&vertex_data, temp_positions, temp_colors)) {
+                ERR("Failed to create vertex data");
+                continue;
             }
         }
 
@@ -5370,17 +5756,22 @@ static bool create_mesh_from_gltf(const GLTF_Asset* asset, size_t mesh_index, co
                 continue;
         }
 
-        Mesh* mesh = &state.meshes[state.mesh_count];
-        if (!create_gpu_mesh(temp_vertices, vertex_count, temp_indices, index_accessor->count, mesh)) {
+        Mesh* mesh = skinned ? &state.skinned_meshes[state.skinned_mesh_count] : &state.meshes[state.mesh_count];
+        if (!create_gpu_mesh(vertex_size, vertex_data, vertex_count, temp_indices, index_accessor->count, mesh)) {
+            free(vertex_data);
             ERR("Failed to create GPU mesh from glTF data");
             continue;
         }
+        free(vertex_data);
         mesh->model_matrix = *transform;
-        state.mesh_count++;
+        if (skinned) {
+            state.skinned_mesh_count++;
+        } else {
+            state.mesh_count++;
+        }
     }
 
     free(temp_floats);
-    free(temp_vertices);
     free(temp_indices);
 
     return true;
@@ -5406,10 +5797,57 @@ static bool init_meshes_from_gltf(const char *gltf_filename)
         // Convert from glTF Y-up to Z-up
         node_transform = mat4_mul(&mat_yup_to_zup, &node_transform);
 
-        if (!create_mesh_from_gltf(&asset, node->mesh, &node_transform)) {
+        bool skinned = (node->flags & GLTF_NODE_FLAG_HAS_SKIN) != 0;
+        GLTF_Skin* skin = NULL;
+        if (skinned) {
+            if (node->skin < 0 || (size_t)node->skin >= asset.skin_count) {
+                WARN("glTF node has invalid skin index");
+                gltf_free(&asset);
+                return false;
+            }
+            skin = &asset.skins[node->skin];
+        }
+
+        if (!create_mesh_from_gltf(&asset, node->mesh, &node_transform, skinned)) {
             WARN("Failed to create mesh from glTF node");
             gltf_free(&asset);
             return false;
+        }
+
+        if (skin) {
+            Mat4* matrices = malloc(sizeof(Mat4) * skin->joint_count * 2);
+            size_t skin_index = state.skinned_mesh_count - 1;
+            state.skins[skin_index].joint_count           = skin->joint_count;
+            state.skins[skin_index].inverse_bind_matrices = &matrices[0];
+            state.skins[skin_index].joint_matrices        = &matrices[skin->joint_count];
+            if ((skin->flags & GLTF_SKIN_FLAG_HAS_INVERSE_BIND_MATRICES) == 0) {
+                for (size_t j = 0; j < skin->joint_count; ++j) {
+                    state.skins[skin_index].inverse_bind_matrices[j] = mat4_identity();
+                }
+            }
+            else {
+                GLTF_Accessor* ibm_accessor = &asset.accessors[skin->inverse_bind_matrices];
+                Mat4* ibm_matrices = (Mat4*)malloc(sizeof(Mat4) * ibm_accessor->count);
+                if (!gltf_read_accessor_floats(&asset, ibm_accessor, ibm_matrices->c, ibm_accessor->count * 16)) {
+                    ERR("Failed to read inverse bind matrices from glTF skin");
+                    free(ibm_matrices);
+                    gltf_free(&asset);
+                    return false;
+                }
+                ASSERT(ibm_accessor->count == skin->joint_count);
+                for (size_t j = 0; j < skin->joint_count; ++j) {
+                    // state.skins[skin_index].inverse_bind_matrices[j] = ibm_matrices[j];
+                    state.skins[skin_index].inverse_bind_matrices[j] = mat4_mul(&mat_yup_to_zup, &ibm_matrices[j]);
+                }
+            }
+
+            for (size_t j = 0; j < skin->joint_count; ++j) {
+                size_t joint_node_index = skin->joints[j];
+                Mat4 joint_transform;
+                gltf_node_transform_global(&asset, joint_node_index, &joint_transform);
+                // state.skins[skin_index].joint_matrices[j] = joint_transform;
+                state.skins[skin_index].joint_matrices[j] = mat4_mul(&mat_yup_to_zup, &joint_transform);
+            }
         }
     }
 
@@ -5419,6 +5857,14 @@ static bool init_meshes_from_gltf(const char *gltf_filename)
 
 static void meshes_shutdown(void)
 {
+    for (size_t i = 0; i < state.skinned_mesh_count; ++i) {
+        gpu_buffer_destroy(&state.skinned_meshes[i].vertex_buffer);
+        gpu_buffer_destroy(&state.skinned_meshes[i].index_buffer);
+        memset(&state.skinned_meshes[i], 0, sizeof(state.skinned_meshes[i]));
+        free(state.skins[i].inverse_bind_matrices);
+    }
+    state.skinned_mesh_count = 0;
+
     for (size_t i = 0; i < state.mesh_count; ++i) {
         gpu_buffer_destroy(&state.meshes[i].vertex_buffer);
         gpu_buffer_destroy(&state.meshes[i].index_buffer);
@@ -6365,6 +6811,8 @@ static bool gltf_json_parse_buffers         (GLTF_Asset* asset, JSON_Token* buff
 static bool gltf_json_parse_buffer          (GLTF_Asset* asset, GLTF_Buffer* buffer, JSON_Token* buffer_tok);
 static bool gltf_json_parse_buffer_views    (GLTF_Asset* asset, JSON_Token* buffer_views_tok);
 static bool gltf_json_parse_buffer_view     (GLTF_Asset* asset, GLTF_Buffer_View* buffer_view, JSON_Token* buffer_view_tok);
+static bool gltf_json_parse_skins           (GLTF_Asset* asset, JSON_Token* skins_tok);
+static bool gltf_json_parse_skin            (GLTF_Asset* asset, GLTF_Skin* skin, JSON_Token* skin_tok);
 
 static bool gltf_create_node_hierarchy(GLTF_Asset* asset)
 {
@@ -6490,6 +6938,12 @@ static bool gltf_parse_json(GLTF_Asset* asset, const char *json_data, size_t jso
         else if (string_eql(key, string_from_lit("bufferViews"))) {
             if (!gltf_json_parse_buffer_views(asset, val_tok)) {
                 WARN("GLTF: Failed to parse 'bufferViews'");
+                goto error_cleanup;
+            }
+        }
+        else if (string_eql(key, string_from_lit("skins"))) {
+            if (!gltf_json_parse_skins(asset, val_tok)) {
+                WARN("GLTF: Failed to parse 'skins'");
                 goto error_cleanup;
             }
         }
@@ -7121,6 +7575,62 @@ static bool gltf_json_parse_buffer_view(GLTF_Asset* asset, GLTF_Buffer_View* buf
         }
         else {
             WARN("GLTF: Unhandled bufferView key: %.*s\n", (int)key.len, key.ptr);
+        }
+
+        key_tok = json_get_next(val_tok, asset->json.toks, asset->json.tok_count);
+        val_tok = key_tok ? json_get_next(key_tok, asset->json.toks, asset->json.tok_count) : NULL;
+    }
+
+    return true;
+}
+
+static bool gltf_json_parse_skins(GLTF_Asset* asset, JSON_Token* skins_tok)
+{
+    GLTF_JSON_PARSE_OBJECT_ARRAY(GLTF_Skin, asset, skins_tok, skins, skin_count, gltf_json_parse_skin);
+}
+
+static bool gltf_json_parse_skin(GLTF_Asset* asset, GLTF_Skin* skin, JSON_Token* skin_tok)
+{
+    ASSERT(asset);
+    ASSERT(skin);
+    ASSERT(skin_tok);
+
+    if (skin_tok->kind != JSON_TOK_OBJECT) {
+        WARN("GLTF: Skin is not an object");
+        return false;
+    }
+
+    memset(skin, 0, sizeof(GLTF_Skin));
+
+    JSON_Token* key_tok = json_get_first_child(skin_tok, asset->json.toks, asset->json.tok_count);
+    JSON_Token* val_tok = key_tok ? json_get_next(key_tok, asset->json.toks, asset->json.tok_count) : NULL;
+    while (key_tok && val_tok) {
+        String key = gltf_json_to_string(key_tok);
+        if (string_eql(key, string_from_lit("name"))) {
+            skin->name = gltf_json_to_string(val_tok);
+        }
+        else if (string_eql(key, string_from_lit("inverseBindMatrices"))) {
+            if (!gltf_json_parse_int(val_tok, &skin->inverse_bind_matrices)) {
+                WARN("GLTF: Failed to parse skin.inverseBindMatrices");
+                return false;
+            }
+            skin->flags |= GLTF_SKIN_FLAG_HAS_INVERSE_BIND_MATRICES;
+        }
+        else if (string_eql(key, string_from_lit("skeleton"))) {
+            if (!gltf_json_parse_int(val_tok, &skin->skeleton)) {
+                WARN("GLTF: Failed to parse skin.skeleton");
+                return false;
+            }
+            skin->flags |= GLTF_SKIN_FLAG_HAS_SKELETON;
+        }
+        else if (string_eql(key, string_from_lit("joints"))) {
+            if (!gltf_json_parse_int_array(val_tok, &skin->joints, &skin->joint_count, &asset->json)) {
+                WARN("GLTF: Failed to parse skin.joints");
+                return false;
+            }
+        }
+        else {
+            WARN("GLTF: Unhandled skin key: %.*s\n", (int)key.len, key.ptr);
         }
 
         key_tok = json_get_next(val_tok, asset->json.toks, asset->json.tok_count);
